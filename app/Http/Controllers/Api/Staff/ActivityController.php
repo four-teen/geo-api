@@ -17,6 +17,8 @@ class ActivityController extends BaseController
     private const PAGE_LABELS = [
         '/staff/dashboard' => 'Staff Dashboard',
         '/voters' => 'Voter Masterlist',
+        '/voter-map' => 'Voter Map',
+        '/households' => 'Households',
         '/recipients' => 'Voter Masterlist',
         '/barangays' => 'Locations & Precincts',
         '/tribes' => 'Tribes',

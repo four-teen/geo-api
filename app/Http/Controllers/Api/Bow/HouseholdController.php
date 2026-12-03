@@ -12,6 +12,87 @@ use Symfony\Component\HttpKernel\Exception\HttpException;
 
 class HouseholdController extends Controller
 {
+    public function index(Request $request)
+    {
+        $validated = $request->validate([
+            'page' => ['nullable', 'integer', 'min:1'],
+            'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
+        ]);
+
+        $query = DB::table('bow_tbl_households as households')
+            ->join('bow_tbl_recipients as heads', 'heads.recipient_id', '=', 'households.household_head_recipient_id');
+        BowScope::applyBarangayFilter($query, $request->user(), 'heads.barangay');
+
+        $paginator = (clone $query)
+            ->orderBy('heads.last_name')
+            ->orderBy('heads.first_name')
+            ->orderBy('households.household_id')
+            ->paginate($validated['per_page'] ?? 20, [
+                'households.household_id',
+                'heads.first_name',
+                'heads.middle_name',
+                'heads.last_name',
+                'heads.extension',
+                'heads.profile_picture',
+            ], 'page', $validated['page'] ?? 1);
+
+        $totalVoters = $query
+            ->join('bow_tbl_household_members as members', 'members.household_id', '=', 'households.household_id')
+            ->join('bow_tbl_recipients as voters', 'voters.recipient_id', '=', 'members.recipient_id')
+            ->distinct()
+            ->count('members.recipient_id');
+
+        return response()->json([
+            'success' => true,
+            'data' => $paginator->items(),
+            'total_voters' => $totalVoters,
+            'pagination' => [
+                'current_page' => $paginator->currentPage(),
+                'per_page' => $paginator->perPage(),
+                'total' => $paginator->total(),
+            ],
+        ])->header('Cache-Control', 'private, no-store');
+    }
+
+    public function details(Request $request, int $id)
+    {
+        $household = $this->householdById($id);
+        if ($household === null) {
+            throw new HttpException(404, 'Household not found.');
+        }
+
+        $this->findAccessibleRecipient($request, $household['household_head_recipient_id']);
+        $profiles = BowScope::applyBarangayFilter(BowRecipient::query(), $request->user(), 'barangay')
+            ->whereIn('recipient_id', array_column($household['members'], 'recipient_id'))
+            ->with(['barangayRecord:barangay_id,barangay_name', 'purokRecord:purok_id,purok_name'])
+            ->get(['recipient_id', 'profile_picture', 'precinct_no', 'barangay', 'purok', 'birthdate', 'sex'])
+            ->keyBy('recipient_id');
+
+        $household['members'] = array_map(function (array $member) use ($profiles) {
+            $profile = $profiles->get($member['recipient_id']);
+            if (!$profile) {
+                unset($member['voters_id_number']);
+                return $member;
+            }
+
+            $member['profile'] = [
+                'profile_picture' => $profile->profile_picture,
+                'precinct_no' => $profile->precinct_no,
+                'barangay_name' => $profile->barangayRecord?->barangay_name,
+                'purok_name' => $profile->purokRecord?->purok_name,
+                'birthdate' => $profile->birthdate?->toDateString(),
+                'sex' => $profile->sex,
+            ];
+
+            return $member;
+        }, $household['members']);
+
+        return response()->json([
+            'success' => true,
+            'data' => $household,
+        ])->header('Cache-Control', 'private, no-store');
+    }
+
     public function show(Request $request, int $id)
     {
         $recipient = $this->findAccessibleRecipient($request, $id);
@@ -48,6 +129,11 @@ class HouseholdController extends Controller
         $headRecipientId = $household
             ? (int) $household->household_head_recipient_id
             : (int) $recipient->recipient_id;
+
+        if ($headRecipientId !== (int) $recipient->recipient_id) {
+            throw new HttpException(403, "Manage this household from the household head's voter record.");
+        }
+
         $membersByRecipientId->put($headRecipientId, [
             'recipient_id' => $headRecipientId,
             'relationship_to_head' => 'Household head',

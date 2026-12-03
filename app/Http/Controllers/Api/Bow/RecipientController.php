@@ -182,8 +182,8 @@ class RecipientController extends Controller
             'sex' => ['nullable', 'string', 'max:20'],
             'profile_picture' => ['nullable', 'image', 'max:3072'],
             'house_picture' => ['nullable', 'image', 'max:3072'],
-            'latitude' => ['nullable', 'required_with:longitude,location_accuracy_meters,location_captured_at', 'numeric', 'between:-90,90'],
-            'longitude' => ['nullable', 'required_with:latitude,location_accuracy_meters,location_captured_at', 'numeric', 'between:-180,180'],
+            'latitude' => ['required', 'numeric', 'between:-90,90'],
+            'longitude' => ['required', 'numeric', 'between:-180,180'],
             'location_accuracy_meters' => ['nullable', 'numeric', 'min:0', 'max:1000000'],
             'location_captured_at' => ['nullable', 'date'],
             'status' => ['nullable', 'string', 'max:50'],
@@ -210,8 +210,8 @@ class RecipientController extends Controller
             'status' => $this->normalizeVoterStatus($validated['status'] ?? 'ACTIVE'),
             'profile_picture' => null,
             'house_picture' => null,
-            'latitude' => $validated['latitude'] ?? null,
-            'longitude' => $validated['longitude'] ?? null,
+            'latitude' => $validated['latitude'],
+            'longitude' => $validated['longitude'],
             'location_accuracy_meters' => $validated['location_accuracy_meters'] ?? null,
             'location_captured_at' => $validated['location_captured_at'] ?? null,
         ];
@@ -244,6 +244,12 @@ class RecipientController extends Controller
         $recipient = BowRecipient::query()->findOrFail($id);
         $this->ensureRecipientAccess($request, $recipient);
 
+        $updatesCoordinates = $request->hasAny(['latitude', 'longitude', 'location_accuracy_meters', 'location_captured_at']);
+        $request->mergeIfMissing([
+            'latitude' => $recipient->latitude,
+            'longitude' => $recipient->longitude,
+        ]);
+
         $validated = $request->validate([
             'precinct_no' => ['nullable', 'string', 'max:100'],
             'voters_id_number' => ['nullable', 'string', 'max:120'],
@@ -264,13 +270,19 @@ class RecipientController extends Controller
             'remove_profile_picture' => ['nullable', 'boolean'],
             'house_picture' => ['nullable', 'image', 'max:3072'],
             'remove_house_picture' => ['nullable', 'boolean'],
-            'latitude' => ['nullable', 'required_with:longitude,location_accuracy_meters,location_captured_at', 'numeric', 'between:-90,90'],
-            'longitude' => ['nullable', 'required_with:latitude,location_accuracy_meters,location_captured_at', 'numeric', 'between:-180,180'],
+            'latitude' => ['required', 'numeric', 'between:-90,90'],
+            'longitude' => ['required', 'numeric', 'between:-180,180'],
             'location_accuracy_meters' => ['nullable', 'numeric', 'min:0', 'max:1000000'],
             'location_captured_at' => ['nullable', 'date'],
             'remove_location' => ['nullable', 'boolean'],
             'status' => ['nullable', 'string', 'max:50'],
         ]);
+
+        if ((bool) ($validated['remove_location'] ?? false)) {
+            throw ValidationException::withMessages([
+                'remove_location' => ['Residence latitude and longitude are required.'],
+            ]);
+        }
 
         $location = $this->resolveRecipientLocationSelection($request, $validated);
 
@@ -293,12 +305,7 @@ class RecipientController extends Controller
             'status' => $this->normalizeVoterStatus($validated['status'] ?? (string) $recipient->status),
         ];
 
-        if ((bool) ($validated['remove_location'] ?? false)) {
-            $payload['latitude'] = null;
-            $payload['longitude'] = null;
-            $payload['location_accuracy_meters'] = null;
-            $payload['location_captured_at'] = null;
-        } elseif (array_key_exists('latitude', $validated) && array_key_exists('longitude', $validated)) {
+        if ($updatesCoordinates) {
             $payload['latitude'] = $validated['latitude'];
             $payload['longitude'] = $validated['longitude'];
             $payload['location_accuracy_meters'] = $validated['location_accuracy_meters'] ?? null;
