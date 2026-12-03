@@ -91,11 +91,13 @@ class RecordAuditLog
         'bow_tbl_religions' => 'religion_id',
     ];
 
-    private const PRIVATE_RESOURCE_DETAILS = ['voters', 'recipients', 'household'];
+    private const PRIVATE_RESOURCE_DETAILS = ['voters', 'recipients', 'household', 'households'];
     private const STAFF_ROLES = ['staff', 'voter_editor'];
     private const STAFF_PAGE_PATHS = [
         '/staff/dashboard',
         '/voters',
+        '/voter-map',
+        '/households',
         '/recipients',
         '/barangays',
         '/tribes',

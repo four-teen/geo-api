@@ -13,6 +13,7 @@ use App\Http\Controllers\Api\Bow\RecipientController;
 use App\Http\Controllers\Api\Bow\ReligionController;
 use App\Http\Controllers\Api\Bow\TribeController;
 use App\Http\Controllers\Api\Bow\VoterImportController;
+use App\Http\Controllers\Api\Bow\VoterMapController;
 use App\Http\Controllers\Api\Bow\VoterReportController;
 use App\Http\Controllers\Api\Bow\VoterSmsController;
 use App\Http\Controllers\Api\Staff\ActivityController;
@@ -58,7 +59,10 @@ Route::middleware(['auth:sanctum', 'active', 'password_changed'])->group(functio
         Route::get('bow/tribes', [TribeController::class, 'index']);
         Route::get('bow/recipients', [RecipientController::class, 'index']);
         Route::get('bow/voters', [RecipientController::class, 'index']);
+        Route::get('bow/voters/map', [VoterMapController::class, 'index']);
         Route::get('bow/voters/{id}/household', [HouseholdController::class, 'show'])->whereNumber('id');
+        Route::get('bow/households', [HouseholdController::class, 'index']);
+        Route::get('bow/households/{id}', [HouseholdController::class, 'details'])->whereNumber('id');
     });
 
     Route::middleware('permission:bow.manage_geo')->group(function () {
