@@ -1,0 +1,182 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\User;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+use Laravel\Sanctum\Sanctum;
+use Tests\TestCase;
+
+class HouseholdResidenceTest extends TestCase
+{
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        config(['database.default' => 'sqlite', 'database.connections.sqlite.database' => ':memory:']);
+        DB::purge('sqlite');
+        foreach ([
+            '2026_03_05_000010_create_bow_tbl_recipients_table.php',
+            '2026_05_25_000001_create_bow_tbl_tribes_and_add_tribe_id_to_recipients_table.php',
+            '2026_08_04_000001_create_bow_households_tables.php',
+            '2026_08_05_000002_add_house_picture_to_bow_tbl_recipients_table.php',
+            '2026_08_05_000003_add_residence_coordinates_to_bow_tbl_recipients_table.php',
+            '2026_08_06_000001_add_household_residence_coordinates.php',
+        ] as $migration) {
+            (require database_path('migrations/' . $migration))->up();
+        }
+        Schema::create('bow_tbl_barangays', function (Blueprint $table) {
+            $table->increments('barangay_id');
+            $table->string('barangay_name');
+        });
+        Schema::create('bow_tbl_puroks', function (Blueprint $table) {
+            $table->increments('purok_id');
+            $table->unsignedInteger('barangay_id');
+            $table->string('purok_name');
+        });
+        Schema::create('user_barangays', function (Blueprint $table) {
+            $table->unsignedInteger('user_id');
+            $table->unsignedInteger('barangay_id');
+        });
+
+        DB::table('bow_tbl_barangays')->insert([
+            ['barangay_id' => 1, 'barangay_name' => 'Dansuli'],
+            ['barangay_id' => 2, 'barangay_name' => 'Kalawag III'],
+        ]);
+        DB::table('bow_tbl_puroks')->insert(['purok_id' => 1, 'barangay_id' => 1, 'purok_name' => 'Purok 1']);
+        $this->signIn('administrator');
+    }
+
+    public function test_household_coordinates_replace_linked_voter_pins_and_keep_registration(): void
+    {
+        $this->voter(1, 1, ['latitude' => 6.63, 'longitude' => 124.59]);
+        $this->voter(2, 2, ['latitude' => 6.65, 'longitude' => 124.60]);
+        $this->voter(3, 1, ['latitude' => 6.64, 'longitude' => 124.61]);
+        $this->voter(4, 1, ['latitude' => 0, 'longitude' => 0]);
+        $id = $this->createHousehold(1, [2]);
+
+        $this->getJson('/api/bow/voters/map')->assertOk()
+            ->assertJsonCount(1, 'data')->assertJsonPath('data.0.recipient_id', 3);
+        $this->getJson("/api/bow/households/$id")->assertOk()
+            ->assertJsonPath('data.members.0.legacy_location.latitude', 6.63)
+            ->assertJsonPath('data.members.1.legacy_location.latitude', 6.65);
+        $this->patchJson("/api/bow/households/$id/location", ['latitude' => 124.60, 'longitude' => 6.64])
+            ->assertUnprocessable()->assertJsonValidationErrors('latitude');
+        $this->patchJson("/api/bow/households/$id/location", ['latitude' => 0, 'longitude' => 0])
+            ->assertUnprocessable();
+        $this->patchJson("/api/bow/households/$id/location", [
+            'latitude' => 6.6243123, 'longitude' => 124.6012345,
+            'location_accuracy_meters' => 4.25, 'location_captured_at' => '2026-08-06T06:00:00Z',
+        ])->assertOk()
+            ->assertJsonPath('data.latitude', 6.6243123)
+            ->assertJsonPath('data.longitude', 124.6012345)
+            ->assertJsonPath('data.location_captured_at', '2026-08-06T14:00:00+08:00');
+
+        $data = $this->getJson('/api/bow/voters/map')->assertOk()
+            ->assertJsonCount(2, 'data')->assertJsonPath('counts.voters_with_location', 3)
+            ->assertJsonPath('counts.households_with_location', 1)->json('data');
+        $point = collect($data)->firstWhere('kind', 'household');
+        $this->assertSame(6.6243123, $point['latitude']);
+        $members = collect($point['members'])->keyBy('recipient_id');
+        $this->assertSame('Dansuli', $members[1]['barangay_name']);
+        $this->assertSame('Kalawag III', $members[2]['barangay_name']);
+        $this->assertSame('Purok 1', $members[1]['purok_name']);
+        $this->assertDatabaseHas('bow_tbl_recipients', ['recipient_id' => 1, 'latitude' => 6.63, 'barangay' => 1]);
+    }
+
+    public function test_voters_can_be_saved_without_gps_and_transferred_without_moving_the_household(): void
+    {
+        $first = $this->postJson('/api/bow/voters', $this->voterForm() + ['household_action' => 'create'])
+            ->assertCreated()->json('data.recipient_id');
+        $household = $this->getJson("/api/bow/voters/$first/household")->assertOk()->json('data.household_id');
+        $this->patchJson("/api/bow/households/$household/location", ['latitude' => 6.63, 'longitude' => 124.59])->assertOk();
+        $this->postJson('/api/bow/voters', $this->voterForm() + ['household_action' => 'join', 'household_id' => 999])
+            ->assertUnprocessable();
+        $this->assertDatabaseCount('bow_tbl_recipients', 1);
+
+        $this->voter(8, 1, ['latitude' => 6.62, 'longitude' => 124.6]);
+        $this->putJson('/api/bow/voters/8', $this->voterForm() + ['household_action' => 'join', 'household_id' => $household])
+            ->assertOk();
+        $this->putJson("/api/bow/voters/$first", $this->voterForm() + ['household_action' => 'create'])
+            ->assertUnprocessable()->assertJsonValidationErrors('household_action');
+        $this->putJson("/api/bow/voters/$first/household", [
+            'members' => [['recipient_id' => $first], ['recipient_id' => 8]],
+            'head_recipient_id' => 8,
+        ])->assertOk()->assertJsonPath('data.household_head_recipient_id', 8);
+        $this->putJson("/api/bow/voters/$first", $this->voterForm() + ['household_action' => 'create'])
+            ->assertOk();
+        $this->getJson('/api/bow/voters/map')->assertOk()
+            ->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.latitude', 6.63)
+            ->assertJsonPath('data.0.members.0.recipient_id', 8);
+    }
+
+    public function test_retired_coordinates_do_not_reappear_after_a_member_leaves(): void
+    {
+        $this->voter(1, 1);
+        $this->voter(2, 1, ['latitude' => 6.64, 'longitude' => 124.60]);
+        $this->createHousehold(1, [2]);
+        $this->putJson('/api/bow/voters/1/household', ['members' => []])->assertOk();
+        $this->getJson('/api/bow/voters/2/household')->assertOk()->assertJsonPath('legacy_location', null);
+        $this->getJson('/api/bow/voters/map')->assertOk()->assertJsonCount(0, 'data');
+        $this->assertDatabaseHas('bow_tbl_recipients', ['recipient_id' => 2, 'latitude' => 6.64]);
+    }
+
+    public function test_household_coordinates_and_member_names_follow_barangay_scope(): void
+    {
+        $this->voter(1, 1);
+        $this->voter(2, 2);
+        $this->voter(3, 2);
+        $this->voter(4, 1, ['latitude' => 6.61, 'longitude' => 124.58]);
+        $visible = $this->createHousehold(1, [2]);
+        $outsideScope = $this->createHousehold(3, [4]);
+        foreach ([$visible, $outsideScope] as $id) {
+            $this->patchJson("/api/bow/households/$id/location", ['latitude' => 6.63, 'longitude' => 124.59])->assertOk();
+        }
+        DB::table('user_barangays')->insert(['user_id' => 10, 'barangay_id' => 1]);
+        $this->signIn('staff', 'bow.edit_geo');
+
+        $this->getJson('/api/bow/voters/map')->assertOk()
+            ->assertJsonCount(1, 'data')->assertJsonCount(1, 'data.0.members')
+            ->assertJsonPath('data.0.members.0.recipient_id', 1);
+        $this->getJson('/api/bow/voters/4/household')->assertOk()
+            ->assertJsonPath('data.location', null)->assertJsonPath('legacy_location', null);
+        $this->getJson("/api/bow/households/$outsideScope")->assertForbidden();
+        $this->patchJson("/api/bow/households/$outsideScope/location", ['latitude' => 6.62, 'longitude' => 124.58])->assertForbidden();
+        $this->putJson('/api/bow/voters/1/household', ['members' => []])->assertOk();
+        $this->assertDatabaseHas('bow_tbl_household_members', ['household_id' => $visible, 'recipient_id' => 2]);
+
+        $this->signIn('staff', 'bow.view_geo');
+        $this->patchJson("/api/bow/households/$visible/location", ['latitude' => 6.62, 'longitude' => 124.58])->assertForbidden();
+    }
+
+    private function signIn(string $role, string $permission = ''): void
+    {
+        $user = new User(['role' => $role, 'barangay_scope' => 'SPECIFIC', 'is_active' => true]);
+        $user->id = 10;
+        $user->setRelation('permissions', collect([(object) ['code' => $permission]]));
+        Sanctum::actingAs($user);
+    }
+
+    private function voter(int $id, int $barangay, array $coordinates = []): void
+    {
+        DB::table('bow_tbl_recipients')->insert([
+            'recipient_id' => $id, 'first_name' => 'Test', 'last_name' => "Voter $id",
+            'barangay' => $barangay, 'purok' => $barangay === 1 ? 1 : null,
+        ] + $coordinates);
+    }
+
+    private function voterForm(): array
+    {
+        return ['first_name' => 'Test', 'last_name' => 'Voter', 'barangay_id' => 1, 'purok_id' => 1];
+    }
+
+    private function createHousehold(int $head, array $members): int
+    {
+        return $this->putJson("/api/bow/voters/$head/household", [
+            'members' => array_map(fn ($member) => ['recipient_id' => $member], $members),
+        ])->assertOk()->json('data.household_id');
+    }
+}

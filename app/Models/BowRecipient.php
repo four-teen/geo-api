@@ -58,6 +58,15 @@ class BowRecipient extends Model
         'location_captured_at' => 'datetime',
     ];
 
+    public static function retireLegacyLocations(array $recipientIds): void
+    {
+        static::query()->whereIntegerInRaw('recipient_id', $recipientIds)
+            ->whereNull('legacy_location_retired_at')
+            ->whereNotNull('latitude')
+            ->whereNotNull('longitude')
+            ->toBase()->update(['legacy_location_retired_at' => now()]);
+    }
+
     public function barangayRecord(): BelongsTo
     {
         return $this->belongsTo(BowBarangay::class, 'barangay', 'barangay_id');

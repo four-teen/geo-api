@@ -16,92 +16,112 @@ namespace App\Http\Controllers\Api\Bow;
 
 use App\Http\Controllers\Controller;
 use App\Support\BowScope;
+use App\Support\LoadProgress;
+use Closure;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class DashboardStatsController extends Controller
 {
-    public function voterInsights(Request $request): JsonResponse
+    private const COVERAGE_CACHE_SECONDS = 15;
+
+    public function voterInsights(Request $request): JsonResponse|StreamedResponse
     {
-        $baseQuery = DB::table('bow_tbl_recipients as r');
-        BowScope::applyBarangayFilter($baseQuery, $request->user(), 'r.barangay');
-
-        $snapshotRow = (clone $baseQuery)
-            ->selectRaw('COUNT(*) as total_voters')
-            ->selectRaw('SUM(CASE WHEN r.barangay IS NOT NULL THEN 1 ELSE 0 END) as assigned_barangay')
-            ->selectRaw('SUM(CASE WHEN r.purok IS NOT NULL THEN 1 ELSE 0 END) as assigned_purok')
-            ->selectRaw("SUM(CASE WHEN {$this->validOccupationSql()} THEN 1 ELSE 0 END) as occupation_tagged")
-            ->first();
-
-        $totalVoters = (int) ($snapshotRow->total_voters ?? 0);
-        $assignedBarangay = (int) ($snapshotRow->assigned_barangay ?? 0);
-        $assignedPurok = (int) ($snapshotRow->assigned_purok ?? 0);
-        $occupationTagged = (int) ($snapshotRow->occupation_tagged ?? 0);
-
-        $occupationTotals = $this->buildOccupationTotals(clone $baseQuery);
-        arsort($occupationTotals);
-
-        $topProfessions = collect($occupationTotals)
-            ->map(fn (int $total, string $label) => [
-                'label' => $label,
-                'total' => $total,
-                'share' => $totalVoters > 0 ? round(($total / $totalVoters) * 100, 1) : 0.0,
-            ])
-            ->values();
-
-        $leadingProfession = $topProfessions->first();
-
-        $ageRows = $this->buildAgeEvaluationRows(clone $baseQuery);
-        $barangayDistribution = $this->buildBarangayDistribution($request, $totalVoters);
-        $topBarangays = $barangayDistribution
-            ->where('total', '>', 0)
-            ->sortByDesc('total')
-            ->take(6)
-            ->values();
-        $purokDistribution = $this->buildPurokDistribution(clone $baseQuery);
-        $topReligions = collect();
-        $topTribes = collect();
-
-        // The administrator dashboard does not display these two breakdowns.
-        // Staff dashboards retain the full response by omitting compact=1.
-        if (!$request->boolean('compact')) {
-            $topReligions = $this->buildTopReligions(clone $baseQuery, $totalVoters);
-            $topTribes = $this->buildTopTribes(clone $baseQuery, $totalVoters);
+        if ($request->query('view') === 'coverage' && $request->boolean('stream')) {
+            return LoadProgress::stream(
+                ['Reading voter totals…', 'Reading barangay coverage…'],
+                'Receiving dashboard data…',
+                fn (Closure $advance) => $this->loadVoterInsights($request, $advance)
+            );
         }
 
-        return response()->json([
+        return response()->json($this->loadVoterInsights($request))->header('Cache-Control', 'private, no-store');
+    }
+
+    private function loadVoterInsights(Request $request, ?Closure $advance = null): array
+    {
+        $barangayIds = BowScope::allowedBarangayIds($request->user());
+
+        if ($request->query('view') === 'coverage') {
+            $scope = 'all';
+            if ($barangayIds !== null) {
+                sort($barangayIds, SORT_NUMERIC);
+                $scope = hash('sha256', implode(',', $barangayIds));
+            }
+
+            $insights = Cache::remember(
+                "bow:dashboard:coverage:v2:{$scope}",
+                self::COVERAGE_CACHE_SECONDS,
+                fn () => $this->buildVoterInsights($barangayIds, 'coverage', $advance)
+            );
+        } else {
+            $insights = $this->buildVoterInsights($barangayIds, $request->boolean('compact') ? 'compact' : 'full');
+        }
+
+        return $insights;
+    }
+
+    private function buildVoterInsights(?array $barangayIds, string $view, ?Closure $advance = null): array
+    {
+        $baseQuery = DB::table('bow_tbl_recipients as r');
+        if ($barangayIds !== null) {
+            $baseQuery->whereIntegerInRaw('r.barangay', $barangayIds);
+        }
+
+        $ageRows = $view === 'coverage' ? null : $this->buildAgeEvaluationRows(clone $baseQuery);
+        $totals = $ageRows === null
+            ? (array) $this->selectVoterTotals(clone $baseQuery)->first()
+            : [
+                'voters' => $ageRows->sum('voters'),
+                'occupation_tagged' => $ageRows->sum('occupation_tagged'),
+                'assigned_barangay' => $ageRows->sum('assigned_barangay'),
+                'assigned_purok' => $ageRows->sum('assigned_purok'),
+            ];
+        $totalVoters = (int) $totals['voters'];
+        $occupationTagged = (int) $totals['occupation_tagged'];
+        $advance?->__invoke();
+        $barangayDistribution = $this->buildBarangayDistribution($barangayIds, $totalVoters);
+
+        $insights = [
             'success' => true,
             'snapshot' => [
                 'total_voters' => $totalVoters,
                 'occupation_tagged' => $occupationTagged,
                 'occupation_coverage' => $totalVoters > 0 ? round(($occupationTagged / $totalVoters) * 100, 1) : 0.0,
-                'unique_professions' => count($occupationTotals),
-                'assigned_barangay' => $assignedBarangay,
-                'assigned_purok' => $assignedPurok,
-                'leading_profession' => $leadingProfession ?? [
-                    'label' => 'No profession data',
-                    'total' => 0,
-                    'share' => 0.0,
-                ],
+                'assigned_barangay' => (int) $totals['assigned_barangay'],
+                'assigned_purok' => (int) $totals['assigned_purok'],
             ],
-            'profession_snapshot' => $topProfessions->take(4)->values(),
-            'top_professions' => $topProfessions->take(8)->values(),
-            'top_barangays' => $topBarangays,
             'barangay_distribution' => $barangayDistribution,
             'barangay_summary' => [
                 'total_barangays' => $barangayDistribution->count(),
                 'barangays_with_voters' => $barangayDistribution->where('total', '>', 0)->count(),
                 'barangays_without_voters' => $barangayDistribution->where('total', 0)->count(),
             ],
+        ];
+
+        if ($ageRows === null) {
+            $insights['barangay_distribution'] = $barangayDistribution->map(fn (array $row) => [
+                'barangay_id' => $row['barangay_id'],
+                'label' => $row['label'],
+                'status' => $row['status'],
+                'total' => $row['total'],
+            ]);
+
+            return $insights;
+        }
+
+        $purokDistribution = $this->buildPurokDistribution(clone $baseQuery);
+        $insights += [
             'purok_distribution' => $purokDistribution,
             'purok_summary' => [
                 'unique_puroks' => $purokDistribution->count(),
                 'existing_puroks' => $purokDistribution->where('is_import_created', false)->count(),
                 'import_created_puroks' => $purokDistribution->where('is_import_created', true)->count(),
             ],
-            'top_religions' => $topReligions,
-            'top_tribes' => $topTribes,
             'evaluation_chart' => [
                 'categories' => $ageRows->pluck('age_group')->values(),
                 'series' => [
@@ -123,7 +143,33 @@ class DashboardStatsController extends Controller
                     ],
                 ],
             ],
-        ]);
+        ];
+
+        $occupationTotals = $this->buildOccupationTotals(clone $baseQuery);
+        arsort($occupationTotals);
+
+        $topProfessions = collect($occupationTotals)
+            ->map(fn (int $total, string $label) => [
+                'label' => $label,
+                'total' => $total,
+                'share' => $totalVoters > 0 ? round(($total / $totalVoters) * 100, 1) : 0.0,
+            ])
+            ->values();
+
+        $insights['snapshot']['unique_professions'] = count($occupationTotals);
+        $insights['snapshot']['leading_profession'] = $topProfessions->first() ?? [
+            'label' => 'No profession data',
+            'total' => 0,
+            'share' => 0.0,
+        ];
+
+        return $insights + [
+            'profession_snapshot' => $topProfessions->take(4)->values(),
+            'top_professions' => $topProfessions->take(8)->values(),
+            'top_barangays' => $barangayDistribution->where('total', '>', 0)->sortByDesc('total')->take(6)->values(),
+            'top_religions' => $view === 'full' ? $this->buildTopReligions(clone $baseQuery, $totalVoters) : [],
+            'top_tribes' => $view === 'full' ? $this->buildTopTribes(clone $baseQuery, $totalVoters) : [],
+        ];
     }
 
     /**
@@ -411,16 +457,20 @@ class DashboardStatsController extends Controller
         return $totals;
     }
 
-    private function buildAgeEvaluationRows($baseQuery)
+    private function selectVoterTotals(Builder $query): Builder
     {
-        $rows = $baseQuery
-            ->selectRaw($this->ageGroupCaseSql() . ' as age_group')
+        return $query
             ->selectRaw('COUNT(*) as voters')
             ->selectRaw("SUM(CASE WHEN {$this->validOccupationSql()} THEN 1 ELSE 0 END) as occupation_tagged")
-            ->selectRaw("SUM(CASE WHEN r.barangay IS NOT NULL THEN 1 ELSE 0 END) as assigned_barangay")
-            ->selectRaw("SUM(CASE WHEN r.purok IS NOT NULL THEN 1 ELSE 0 END) as assigned_purok")
+            ->selectRaw('COUNT(r.barangay) as assigned_barangay')
+            ->selectRaw('COUNT(r.purok) as assigned_purok');
+    }
+
+    private function buildAgeEvaluationRows(Builder $baseQuery)
+    {
+        $rows = $this->selectVoterTotals($baseQuery)
+            ->selectRaw($this->ageGroupCaseSql() . ' as age_group')
             ->groupBy('age_group')
-            ->orderByRaw($this->ageGroupSortSql())
             ->get()
             ->keyBy('age_group');
 
@@ -444,20 +494,24 @@ class DashboardStatsController extends Controller
         })->values();
     }
 
-    private function buildBarangayDistribution(Request $request, int $totalVoters)
+    private function buildBarangayDistribution(?array $barangayIds, int $totalVoters)
     {
+        $voterCount = DB::table('bow_tbl_recipients as r')
+            ->selectRaw('COUNT(*)')
+            ->whereColumn('r.barangay', 'b.barangay_id');
+
         $query = DB::table('bow_tbl_barangays as b')
-            ->leftJoin('bow_tbl_recipients as r', 'r.barangay', '=', 'b.barangay_id')
             ->select([
                 'b.barangay_id',
                 'b.barangay_name',
                 'b.status',
             ])
-            ->selectRaw('COUNT(r.recipient_id) as total')
-            ->groupBy('b.barangay_id', 'b.barangay_name', 'b.status')
+            ->selectSub($voterCount, 'total')
             ->orderBy('b.barangay_name');
 
-        BowScope::applyBarangayFilter($query, $request->user(), 'b.barangay_id');
+        if ($barangayIds !== null) {
+            $query->whereIntegerInRaw('b.barangay_id', $barangayIds);
+        }
 
         return $query
             ->get()
@@ -473,17 +527,23 @@ class DashboardStatsController extends Controller
 
     private function buildPurokDistribution($baseQuery)
     {
-        return $baseQuery
-            ->join('bow_tbl_puroks as p', 'p.purok_id', '=', 'r.purok')
-            ->leftJoin('bow_tbl_barangays as b', 'b.barangay_id', '=', 'p.barangay_id')
+        $voterCounts = $baseQuery
             ->whereNotNull('r.purok')
+            ->select('r.purok')
+            ->selectRaw('COUNT(*) as total')
+            ->groupBy('r.purok');
+
+        return DB::query()
+            ->fromSub($voterCounts, 'voter_counts')
+            ->join('bow_tbl_puroks as p', 'p.purok_id', '=', 'voter_counts.purok')
+            ->leftJoin('bow_tbl_barangays as b', 'b.barangay_id', '=', 'p.barangay_id')
             ->select([
                 'p.purok_id',
                 'p.purok_name',
                 'p.created_from_import_id',
                 'b.barangay_name',
             ])
-            ->selectRaw('COUNT(r.recipient_id) as total')
+            ->selectRaw('SUM(voter_counts.total) as total')
             ->groupBy(
                 'p.purok_id',
                 'p.purok_name',
@@ -594,18 +654,4 @@ class DashboardStatsController extends Controller
             ELSE '60+'
         END";
     }
-
-    private function ageGroupSortSql(): string
-    {
-        return "CASE age_group
-            WHEN 'Under 18' THEN 1
-            WHEN '18-29' THEN 2
-            WHEN '30-44' THEN 3
-            WHEN '45-59' THEN 4
-            WHEN '60+' THEN 5
-            ELSE 6
-        END";
-    }
-
-
 }
