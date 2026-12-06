@@ -113,6 +113,7 @@ Route::middleware(['auth:sanctum', 'active', 'password_changed'])->group(functio
         Route::put('bow/voters/{id}', [RecipientController::class, 'update'])->whereNumber('id');
         Route::patch('bow/voters/{id}', [RecipientController::class, 'update'])->whereNumber('id');
         Route::put('bow/voters/{id}/household', [HouseholdController::class, 'update'])->whereNumber('id');
+        Route::patch('bow/households/{id}/location', [HouseholdController::class, 'updateLocation'])->whereNumber('id');
         Route::post('bow/voters/{id}/sms', [VoterSmsController::class, 'store'])
             ->whereNumber('id')
             ->middleware('throttle:10,1');

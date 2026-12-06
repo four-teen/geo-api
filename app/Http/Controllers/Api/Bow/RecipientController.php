@@ -7,9 +7,13 @@ use App\Models\BowBarangay;
 use App\Models\BowPurok;
 use App\Models\BowRecipient;
 use App\Support\BowScope;
+use App\Support\LoadProgress;
+use Closure;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Pagination\LengthAwarePaginator;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
@@ -32,10 +36,31 @@ class RecipientController extends Controller
             'sort_dir' => ['nullable', Rule::in(['asc', 'desc'])],
             'page' => ['nullable', 'integer', 'min:1'],
             'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
+            'view' => ['nullable', Rule::in(['registry'])],
+            'include_barangays' => ['nullable', 'boolean'],
         ]);
 
+        if (($validated['view'] ?? null) === 'registry' && $request->boolean('stream')) {
+            $steps = ['Counting matching voters…', 'Reading this page of voters…'];
+            if (!empty($validated['include_barangays'])) {
+                $steps[] = 'Reading barangay options…';
+            }
+
+            return LoadProgress::stream(
+                $steps,
+                'Receiving voter records…',
+                fn (Closure $advance) => $this->listRecipients($request, $validated, $advance)
+            );
+        }
+
+        return response()->json($this->listRecipients($request, $validated))->header('Cache-Control', 'private, no-store');
+    }
+
+    private function listRecipients(Request $request, array $validated, ?Closure $advance = null): array
+    {
         $page = (int) ($validated['page'] ?? 1);
         $perPage = (int) ($validated['per_page'] ?? 20);
+        $registry = ($validated['view'] ?? null) === 'registry';
 
         $barangayFilter = array_key_exists('barangay_id', $validated)
             ? $validated['barangay_id']
@@ -45,10 +70,14 @@ class RecipientController extends Controller
             ? $validated['purok_id']
             : ($validated['purok'] ?? null);
 
-        $scopedQuery = $this->recipientListQuery();
-        $this->applyScopedBarangayFilter($scopedQuery, $request);
-        $totalCount = (clone $scopedQuery)->count();
+        $allowedBarangayIds = BowScope::allowedBarangayIds($request->user());
+        $scopedRecipients = BowRecipient::query();
+        if ($allowedBarangayIds !== null) {
+            $scopedRecipients->whereIntegerInRaw('bow_tbl_recipients.barangay', $allowedBarangayIds);
+        }
+        $totalCount = (clone $scopedRecipients)->count();
 
+        $scopedQuery = $this->recipientListQuery($scopedRecipients);
         $query = clone $scopedQuery;
 
         if (!empty($validated['status'])) {
@@ -85,19 +114,65 @@ class RecipientController extends Controller
             });
         }
 
-        $filteredCount = (clone $query)->count();
+        $hasFilters = !empty($validated['status']) || !empty($validated['precinct_no']) || !empty($validated['search'])
+            || !$this->isIgnoredFilterValue($barangayFilter) || !$this->isIgnoredFilterValue($purokFilter);
+        $filteredCount = $hasFilters ? (clone $query)->count() : $totalCount;
+        $advance?->__invoke();
 
         $sortBy = (string) ($validated['sort_by'] ?? 'updated_at');
         $sortDir = (string) ($validated['sort_dir'] ?? 'desc');
 
         $this->applySort($query, $sortBy, $sortDir);
 
-        $paginator = $query->paginate($perPage, ['*'], 'page', $page);
-
+        $rows = $filteredCount > 0 ? $query->forPage($page, $perPage)->get() : collect();
+        $paginator = new LengthAwarePaginator($rows, $filteredCount, $perPage, $page);
         $data = collect($paginator->items())
-            ->map(fn (BowRecipient $recipient) => $this->serializeRecipient($recipient))
+            ->map(function (BowRecipient $recipient) use ($registry) {
+                $data = $this->serializeRecipient($recipient);
+
+                return $registry
+                    ? Arr::except($data, ['import_id', 'source_record_no', 'source_full_name', 'source_address', 'row_fingerprint'])
+                    : $data;
+            })
             ->values();
 
+        $result = [
+            'success' => true,
+            'data' => $data,
+            'counts' => [
+                'filtered' => $filteredCount,
+                'total' => $totalCount,
+                'display' => "{$filteredCount}/{$totalCount}",
+            ],
+            'pagination' => [
+                'current_page' => $paginator->currentPage(),
+                'per_page' => $paginator->perPage(),
+                'total' => $paginator->total(),
+                'last_page' => $paginator->lastPage(),
+                'from' => $paginator->firstItem(),
+                'to' => $paginator->lastItem(),
+                'has_more_pages' => $paginator->hasMorePages(),
+            ],
+        ];
+
+        if (!$registry) {
+            $result['filters'] = $this->recipientFilterOptions($scopedQuery);
+        }
+
+        if (!empty($validated['include_barangays'])) {
+            $advance?->__invoke();
+            $barangays = BowBarangay::query();
+            if ($allowedBarangayIds !== null) {
+                $barangays->whereIntegerInRaw('barangay_id', $allowedBarangayIds);
+            }
+            $result['barangays'] = $barangays->orderBy('barangay_name')->get(['barangay_id', 'barangay_name']);
+        }
+
+        return $result;
+    }
+
+    private function recipientFilterOptions(Builder $scopedQuery): array
+    {
         $hasUnassignedBarangay = (clone $scopedQuery)
             ->where(function (Builder $inner) {
                 $this->applyUnassignedLocationFilter($inner, 'bow_tbl_recipients.barangay', 'recipient_barangay_lookup.barangay_id');
@@ -138,28 +213,10 @@ class RecipientController extends Controller
             array_unshift($purokOptions, 'Un Assigned');
         }
 
-        return response()->json([
-            'success' => true,
-            'data' => $data,
-            'counts' => [
-                'filtered' => $filteredCount,
-                'total' => $totalCount,
-                'display' => "{$filteredCount}/{$totalCount}",
-            ],
-            'filters' => [
-                'barangay' => array_merge(['None'], $barangayOptions),
-                'purok' => array_merge(['None'], $purokOptions),
-            ],
-            'pagination' => [
-                'current_page' => $paginator->currentPage(),
-                'per_page' => $paginator->perPage(),
-                'total' => $paginator->total(),
-                'last_page' => $paginator->lastPage(),
-                'from' => $paginator->firstItem(),
-                'to' => $paginator->lastItem(),
-                'has_more_pages' => $paginator->hasMorePages(),
-            ],
-        ]);
+        return [
+            'barangay' => array_merge(['None'], $barangayOptions),
+            'purok' => array_merge(['None'], $purokOptions),
+        ];
     }
 
     public function store(Request $request)
@@ -182,10 +239,9 @@ class RecipientController extends Controller
             'sex' => ['nullable', 'string', 'max:20'],
             'profile_picture' => ['nullable', 'image', 'max:3072'],
             'house_picture' => ['nullable', 'image', 'max:3072'],
-            'latitude' => ['required', 'numeric', 'between:-90,90'],
-            'longitude' => ['required', 'numeric', 'between:-180,180'],
-            'location_accuracy_meters' => ['nullable', 'numeric', 'min:0', 'max:1000000'],
-            'location_captured_at' => ['nullable', 'date'],
+            'household_action' => ['nullable', Rule::in(['join', 'create'])],
+            'household_id' => ['required_if:household_action,join', 'nullable', 'integer', 'min:1'],
+            'relationship_to_head' => ['nullable', 'string', 'max:80'],
             'status' => ['nullable', 'string', 'max:50'],
         ]);
 
@@ -210,10 +266,6 @@ class RecipientController extends Controller
             'status' => $this->normalizeVoterStatus($validated['status'] ?? 'ACTIVE'),
             'profile_picture' => null,
             'house_picture' => null,
-            'latitude' => $validated['latitude'],
-            'longitude' => $validated['longitude'],
-            'location_accuracy_meters' => $validated['location_accuracy_meters'] ?? null,
-            'location_captured_at' => $validated['location_captured_at'] ?? null,
         ];
 
         if ($request->hasFile('profile_picture')) {
@@ -224,13 +276,20 @@ class RecipientController extends Controller
             $payload['house_picture'] = $this->storeHousePicture($request->file('house_picture'));
         }
 
-        $recipient = null;
-        DB::transaction(function () use ($payload, &$recipient) {
-            $recipient = new BowRecipient();
-            $recipient->fill($payload);
-            $recipient->recipient_id = $this->nextLegacyId('bow_tbl_recipients', 'recipient_id');
-            $recipient->save();
-        }, 3);
+        try {
+            $recipient = DB::transaction(function () use ($request, $payload, $validated) {
+                $recipient = new BowRecipient($payload);
+                $recipient->recipient_id = $this->nextLegacyId('bow_tbl_recipients', 'recipient_id');
+                $recipient->save();
+                $this->assignHousehold($request, $recipient, $validated);
+
+                return $recipient;
+            }, 3);
+        } catch (\Throwable $error) {
+            $this->removeRecipientImageFile($payload['profile_picture']);
+            $this->removeRecipientImageFile($payload['house_picture']);
+            throw $error;
+        }
 
         return response()->json([
             'success' => true,
@@ -243,12 +302,6 @@ class RecipientController extends Controller
     {
         $recipient = BowRecipient::query()->findOrFail($id);
         $this->ensureRecipientAccess($request, $recipient);
-
-        $updatesCoordinates = $request->hasAny(['latitude', 'longitude', 'location_accuracy_meters', 'location_captured_at']);
-        $request->mergeIfMissing([
-            'latitude' => $recipient->latitude,
-            'longitude' => $recipient->longitude,
-        ]);
 
         $validated = $request->validate([
             'precinct_no' => ['nullable', 'string', 'max:100'],
@@ -270,19 +323,11 @@ class RecipientController extends Controller
             'remove_profile_picture' => ['nullable', 'boolean'],
             'house_picture' => ['nullable', 'image', 'max:3072'],
             'remove_house_picture' => ['nullable', 'boolean'],
-            'latitude' => ['required', 'numeric', 'between:-90,90'],
-            'longitude' => ['required', 'numeric', 'between:-180,180'],
-            'location_accuracy_meters' => ['nullable', 'numeric', 'min:0', 'max:1000000'],
-            'location_captured_at' => ['nullable', 'date'],
-            'remove_location' => ['nullable', 'boolean'],
+            'household_action' => ['nullable', Rule::in(['join', 'create', 'detach'])],
+            'household_id' => ['required_if:household_action,join', 'nullable', 'integer', 'min:1'],
+            'relationship_to_head' => ['nullable', 'string', 'max:80'],
             'status' => ['nullable', 'string', 'max:50'],
         ]);
-
-        if ((bool) ($validated['remove_location'] ?? false)) {
-            throw ValidationException::withMessages([
-                'remove_location' => ['Residence latitude and longitude are required.'],
-            ]);
-        }
 
         $location = $this->resolveRecipientLocationSelection($request, $validated);
 
@@ -305,13 +350,6 @@ class RecipientController extends Controller
             'status' => $this->normalizeVoterStatus($validated['status'] ?? (string) $recipient->status),
         ];
 
-        if ($updatesCoordinates) {
-            $payload['latitude'] = $validated['latitude'];
-            $payload['longitude'] = $validated['longitude'];
-            $payload['location_accuracy_meters'] = $validated['location_accuracy_meters'] ?? null;
-            $payload['location_captured_at'] = $validated['location_captured_at'] ?? null;
-        }
-
         $removeOldPicture = false;
         if ($request->hasFile('profile_picture')) {
             $payload['profile_picture'] = $this->storeProfilePicture($request->file('profile_picture'));
@@ -333,7 +371,18 @@ class RecipientController extends Controller
         $oldPicturePath = (string) ($recipient->profile_picture ?? '');
         $oldHousePicturePath = (string) ($recipient->house_picture ?? '');
 
-        $recipient->update($payload);
+        try {
+            DB::transaction(function () use ($request, $id, $payload, $validated) {
+                $voter = BowRecipient::query()->lockForUpdate()->findOrFail($id);
+                $this->ensureRecipientAccess($request, $voter);
+                $voter->update($payload);
+                $this->assignHousehold($request, $voter, $validated);
+            }, 3);
+        } catch (\Throwable $error) {
+            $this->removeRecipientImageFile($payload['profile_picture'] ?? null);
+            $this->removeRecipientImageFile($payload['house_picture'] ?? null);
+            throw $error;
+        }
 
         if ($removeOldPicture && $oldPicturePath !== '') {
             $this->removeRecipientImageFile($oldPicturePath);
@@ -358,9 +407,11 @@ class RecipientController extends Controller
         $oldPicturePath = (string) ($recipient->profile_picture ?? '');
         $oldHousePicturePath = (string) ($recipient->house_picture ?? '');
 
-        DB::transaction(function () use ($recipient) {
-            $this->detachRecipientFromHousehold((int) $recipient->recipient_id);
-            $recipient->delete();
+        DB::transaction(function () use ($request, $id) {
+            $voter = BowRecipient::query()->lockForUpdate()->findOrFail($id);
+            $this->ensureRecipientAccess($request, $voter);
+            $this->detachRecipientFromHousehold($id);
+            $voter->delete();
         }, 3);
 
         if ($oldPicturePath !== '') {
@@ -375,21 +426,6 @@ class RecipientController extends Controller
             'success' => true,
             'message' => 'Voter deleted successfully.',
         ]);
-    }
-
-    private function applyScopedBarangayFilter(Builder $query, Request $request): void
-    {
-        $allowedBarangayIds = BowScope::allowedBarangayIds($request->user());
-        if ($allowedBarangayIds === null) {
-            return;
-        }
-
-        if (count($allowedBarangayIds) === 0) {
-            $query->whereRaw('1 = 0');
-            return;
-        }
-
-        $query->whereIn('bow_tbl_recipients.barangay', $allowedBarangayIds);
     }
 
     private function ensureRecipientAccess(Request $request, BowRecipient $recipient): void
@@ -415,7 +451,13 @@ class RecipientController extends Controller
         ])));
 
         $attributes = $recipient->attributesToArray();
+        if ($recipient->legacy_location_retired_at !== null) {
+            foreach (['latitude', 'longitude', 'location_accuracy_meters', 'location_captured_at'] as $field) {
+                $attributes[$field] = null;
+            }
+        }
         unset(
+            $attributes['legacy_location_retired_at'],
             $attributes['linked_barangay_id'],
             $attributes['linked_barangay_name'],
             $attributes['linked_purok_id'],
@@ -565,29 +607,94 @@ class RecipientController extends Controller
         return ((int) $maxId) + 1;
     }
 
-    private function detachRecipientFromHousehold(int $recipientId): void
+    private function assignHousehold(Request $request, BowRecipient $recipient, array $validated): void
+    {
+        $action = $validated['household_action'] ?? null;
+        if ($action === null) {
+            return;
+        }
+
+        $recipientId = (int) $recipient->recipient_id;
+        $members = DB::table('bow_tbl_household_members');
+        $current = (clone $members)->where('recipient_id', $recipientId)->lockForUpdate()->first();
+        $target = null;
+        $relationship = trim($validated['relationship_to_head'] ?? '') ?: 'Other household member';
+        if ($action === 'join') {
+            $target = DB::table('bow_tbl_households')->where('household_id', $validated['household_id'])->lockForUpdate()->first();
+            if (!$target) {
+                throw ValidationException::withMessages(['household_id' => ['The selected household no longer exists.']]);
+            }
+            $head = BowRecipient::query()->lockForUpdate()->findOrFail($target->household_head_recipient_id);
+            $this->ensureRecipientAccess($request, $head);
+
+            if ((int) ($current->household_id ?? 0) === (int) $target->household_id) {
+                if ((int) $target->household_head_recipient_id !== $recipientId && isset($validated['relationship_to_head'])) {
+                    $members->where('recipient_id', $recipientId)->update([
+                        'relationship_to_head' => $relationship,
+                        'updated_at' => now(),
+                    ]);
+                }
+                return;
+            }
+        }
+
+        if ($current) {
+            $this->detachRecipientFromHousehold($recipientId, false);
+        }
+        if ($current || $action === 'detach') {
+            BowRecipient::retireLegacyLocations([$recipientId]);
+        }
+
+        if ($action === 'detach') {
+            return;
+        }
+
+        $now = now();
+        $householdId = $target->household_id ?? DB::table('bow_tbl_households')->insertGetId([
+            'household_head_recipient_id' => $recipientId,
+            'created_at' => $now,
+            'updated_at' => $now,
+        ]);
+        $members->insert([
+            'household_id' => $householdId,
+            'recipient_id' => $recipientId,
+            'relationship_to_head' => $action === 'create' ? 'Household head' : $relationship,
+            'created_at' => $now,
+            'updated_at' => $now,
+        ]);
+    }
+
+    private function detachRecipientFromHousehold(int $recipientId, bool $allowHeadReplacement = true): void
     {
         $householdId = DB::table('bow_tbl_household_members')
             ->where('recipient_id', $recipientId)
+            ->lockForUpdate()
             ->value('household_id');
 
         if (!$householdId) {
             return;
         }
 
-        $household = DB::table('bow_tbl_households')->where('household_id', $householdId)->first();
-        DB::table('bow_tbl_household_members')->where('recipient_id', $recipientId)->delete();
+        $household = DB::table('bow_tbl_households')->where('household_id', $householdId)->lockForUpdate()->first();
         $remainingMemberId = DB::table('bow_tbl_household_members')
             ->where('household_id', $householdId)
+            ->where('recipient_id', '<>', $recipientId)
             ->orderBy('household_member_id')
             ->value('recipient_id');
+        $isHead = $household && (int) $household->household_head_recipient_id === $recipientId;
+        if (!$allowHeadReplacement && $isHead && $remainingMemberId) {
+            throw ValidationException::withMessages([
+                'household_action' => ['This voter heads a household with other members. Choose a new head in Manage household before moving this voter.'],
+            ]);
+        }
+        DB::table('bow_tbl_household_members')->where('recipient_id', $recipientId)->delete();
 
         if (!$remainingMemberId) {
             DB::table('bow_tbl_households')->where('household_id', $householdId)->delete();
             return;
         }
 
-        if ($household && (int) $household->household_head_recipient_id === $recipientId) {
+        if ($isHead) {
             DB::table('bow_tbl_households')->where('household_id', $householdId)->update([
                 'household_head_recipient_id' => $remainingMemberId,
                 'updated_at' => now(),
@@ -599,9 +706,9 @@ class RecipientController extends Controller
         }
     }
 
-    private function recipientListQuery(): Builder
+    private function recipientListQuery(Builder $recipients): Builder
     {
-        return BowRecipient::query()
+        return $recipients
             ->leftJoin('bow_tbl_barangays as recipient_barangay_lookup', 'recipient_barangay_lookup.barangay_id', '=', 'bow_tbl_recipients.barangay')
             ->leftJoin('bow_tbl_puroks as recipient_purok_lookup', 'recipient_purok_lookup.purok_id', '=', 'bow_tbl_recipients.purok')
             ->leftJoin('bow_tbl_tribes as recipient_tribe_lookup', 'recipient_tribe_lookup.tribe_id', '=', 'bow_tbl_recipients.tribe_id')
