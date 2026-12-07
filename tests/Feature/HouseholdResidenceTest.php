@@ -30,6 +30,7 @@ class HouseholdResidenceTest extends TestCase
         Schema::create('bow_tbl_barangays', function (Blueprint $table) {
             $table->increments('barangay_id');
             $table->string('barangay_name');
+            $table->string('status')->default('ACTIVE');
         });
         Schema::create('bow_tbl_puroks', function (Blueprint $table) {
             $table->increments('purok_id');
@@ -150,6 +151,60 @@ class HouseholdResidenceTest extends TestCase
 
         $this->signIn('staff', 'bow.view_geo');
         $this->patchJson("/api/bow/households/$visible/location", ['latitude' => 6.62, 'longitude' => 124.58])->assertForbidden();
+    }
+
+    public function test_dashboard_household_total_matches_directory_for_each_scope(): void
+    {
+        $this->voter(1, 1);
+        $this->voter(2, 2);
+        $this->voter(3, 2);
+        $this->voter(4, 1);
+        $this->createHousehold(1, [2]);
+        $this->createHousehold(3, [4]);
+        DB::table('bow_tbl_households')->insert(['household_head_recipient_id' => 999]);
+
+        $dashboard = '/api/bow/dashboard/voter-insights?view=coverage';
+        $directory = '/api/bow/households?per_page=1';
+        $this->getJson($dashboard)->assertOk()->assertJsonPath('snapshot.total_households', 2);
+        $this->getJson($directory)->assertOk()->assertJsonPath('pagination.total', 2);
+
+        $this->signIn('staff', 'bow.view_geo');
+        $this->getJson($dashboard)->assertOk()->assertJsonPath('snapshot.total_households', 0);
+        $this->getJson($directory)->assertOk()->assertJsonPath('pagination.total', 0);
+
+        DB::table('user_barangays')->insert(['user_id' => 10, 'barangay_id' => 1]);
+        $this->getJson($dashboard)->assertOk()->assertJsonPath('snapshot.total_households', 1);
+        $this->getJson($directory)->assertOk()->assertJsonPath('pagination.total', 1);
+    }
+
+    public function test_qr_labels_return_only_requested_household_head_fields_in_selection_order(): void
+    {
+        $this->voter(1, 1, ['precinct_no' => '0123A', 'phone_number' => '09123456789']);
+        $this->voter(2, 2, ['precinct_no' => '0223B', 'phone_number' => '09234567890']);
+        $this->voter(3, 1, ['phone_number' => '09345678901']);
+        $first = $this->createHousehold(1, [3]);
+        $second = $this->createHousehold(2, []);
+
+        $this->postJson('/api/bow/households/qr-labels', ['household_ids' => [$second, $first]])
+            ->assertOk()->assertJsonCount(2, 'data')
+            ->assertJsonPath('data.0.household_id', $second)
+            ->assertJsonPath('data.1.household_id', $first)
+            ->assertJsonPath('data.1.last_name', 'Voter 1')
+            ->assertJsonPath('data.1.precinct_no', '0123A')
+            ->assertJsonPath('data.1.barangay_name', 'Dansuli')
+            ->assertJsonPath('data.1.purok_name', 'Purok 1')
+            ->assertJsonPath('data.1.phone_number', '09123456789')
+            ->assertDontSee('09345678901');
+
+        $this->postJson('/api/bow/households/qr-labels', ['household_ids' => [$first, $first]])
+            ->assertUnprocessable();
+
+        DB::table('user_barangays')->insert(['user_id' => 10, 'barangay_id' => 1]);
+        $this->signIn('staff', 'bow.view_geo');
+        $this->postJson('/api/bow/households/qr-labels', ['household_ids' => [$first]])
+            ->assertOk()->assertJsonPath('data.0.household_id', $first);
+        $this->postJson('/api/bow/households/qr-labels', ['household_ids' => [$first, $second]])
+            ->assertNotFound()->assertDontSee('09234567890');
     }
 
     private function signIn(string $role, string $permission = ''): void

@@ -19,10 +19,12 @@ class ActivityController extends BaseController
         '/voters' => 'Voter Masterlist',
         '/voter-map' => 'Voter Map',
         '/households' => 'Households',
+        '/qr-reader' => 'QR Reader',
         '/recipients' => 'Voter Masterlist',
         '/barangays' => 'Locations & Precincts',
         '/tribes' => 'Tribes',
         '/religions' => 'Religions',
+        '/assistance' => 'Assistance',
     ];
 
     private const ACTIONS = [

@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\BowBarangay;
 use App\Models\BowPurok;
 use App\Models\BowRecipient;
+use App\Services\Bow\VoterDuplicateCheck;
 use App\Support\BowScope;
 use App\Support\LoadProgress;
 use Closure;
@@ -219,7 +220,7 @@ class RecipientController extends Controller
         ];
     }
 
-    public function store(Request $request)
+    public function store(Request $request, VoterDuplicateCheck $duplicates)
     {
         $validated = $request->validate([
             'precinct_no' => ['nullable', 'string', 'max:100'],
@@ -240,9 +241,11 @@ class RecipientController extends Controller
             'profile_picture' => ['nullable', 'image', 'max:3072'],
             'house_picture' => ['nullable', 'image', 'max:3072'],
             'household_action' => ['nullable', Rule::in(['join', 'create'])],
-            'household_id' => ['required_if:household_action,join', 'nullable', 'integer', 'min:1'],
+            'household_id' => ['required_if:household_action,join', 'nullable', 'integer', 'min:1',
+                Rule::when($request->input('household_action') === 'join', [Rule::exists('bow_tbl_households', 'household_id')])],
             'relationship_to_head' => ['nullable', 'string', 'max:80'],
             'status' => ['nullable', 'string', 'max:50'],
+            'duplicate_review_token' => ['nullable', 'string', 'max:512'],
         ]);
 
         $location = $this->resolveRecipientLocationSelection($request, $validated);
@@ -254,7 +257,7 @@ class RecipientController extends Controller
             'middle_name' => $validated['middle_name'] ?? null,
             'last_name' => $validated['last_name'],
             'extension' => $validated['extension'] ?? null,
-            'birthdate' => $validated['birthdate'] ?? null,
+            'birthdate' => isset($validated['birthdate']) ? date('Y-m-d', strtotime($validated['birthdate'])) : null,
             'occupation' => $validated['occupation'] ?? null,
             'barangay' => $location['barangay_id'],
             'purok' => $location['purok_id'],
@@ -268,23 +271,25 @@ class RecipientController extends Controller
             'house_picture' => null,
         ];
 
-        if ($request->hasFile('profile_picture')) {
-            $payload['profile_picture'] = $this->storeProfilePicture($request->file('profile_picture'));
-        }
-
-        if ($request->hasFile('house_picture')) {
-            $payload['house_picture'] = $this->storeHousePicture($request->file('house_picture'));
-        }
-
         try {
-            $recipient = DB::transaction(function () use ($request, $payload, $validated) {
-                $recipient = new BowRecipient($payload);
-                $recipient->recipient_id = $this->nextLegacyId('bow_tbl_recipients', 'recipient_id');
-                $recipient->save();
-                $this->assignHousehold($request, $recipient, $validated);
+            $recipient = $duplicates->duringCreation(function () use ($duplicates, $request, &$payload, $validated) {
+                $duplicates->ensureCanCreate($payload, $request->user(), $validated['duplicate_review_token'] ?? null);
+                if ($request->hasFile('profile_picture')) {
+                    $payload['profile_picture'] = $this->storeProfilePicture($request->file('profile_picture'));
+                }
+                if ($request->hasFile('house_picture')) {
+                    $payload['house_picture'] = $this->storeHousePicture($request->file('house_picture'));
+                }
 
-                return $recipient;
-            }, 3);
+                return DB::transaction(function () use ($request, $payload, $validated) {
+                    $recipient = new BowRecipient($payload);
+                    $recipient->recipient_id = $this->nextLegacyId('bow_tbl_recipients', 'recipient_id');
+                    $recipient->save();
+                    $this->assignHousehold($request, $recipient, $validated);
+
+                    return $recipient;
+                }, 3);
+            });
         } catch (\Throwable $error) {
             $this->removeRecipientImageFile($payload['profile_picture']);
             $this->removeRecipientImageFile($payload['house_picture']);
