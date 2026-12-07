@@ -42,6 +42,7 @@ class RecordAuditLog
         'account' => ['username', 'name', 'designation', 'role', 'is_active', 'can_delete', 'barangay_scope'],
         'barangay' => ['barangay_name', 'status'],
         'purok' => ['purok_name', 'barangay_id', 'status'],
+        'assistance' => ['assistance_name', 'status'],
         'patient' => [
             'last_name',
             'first_name',
@@ -75,6 +76,7 @@ class RecordAuditLog
         'precinct' => ['precinct_id', 'id'],
         'tribes' => ['tribe_id', 'id'],
         'religions' => ['religion_id', 'id'],
+        'assistance' => ['assistance_id', 'id'],
     ];
 
     private const PRIMARY_KEYS = [
@@ -89,6 +91,7 @@ class RecordAuditLog
         'bow_tbl_precincts' => 'precinct_id',
         'bow_tbl_tribes' => 'tribe_id',
         'bow_tbl_religions' => 'religion_id',
+        'bow_tbl_assistance_types' => 'assistance_id',
     ];
 
     private const PRIVATE_RESOURCE_DETAILS = ['voters', 'recipients', 'household', 'households'];
@@ -98,10 +101,12 @@ class RecordAuditLog
         '/voters',
         '/voter-map',
         '/households',
+        '/qr-reader',
         '/recipients',
         '/barangays',
         '/tribes',
         '/religions',
+        '/assistance',
     ];
 
     private static ?bool $logTableExists = null;
@@ -611,6 +616,7 @@ class RecordAuditLog
             'precinct' => 'bow_tbl_precincts',
             'tribes' => 'bow_tbl_tribes',
             'religions' => 'bow_tbl_religions',
+            'assistance' => 'bow_tbl_assistance_types',
         ];
 
         return $map[strtolower($resourceName)] ?? null;
@@ -849,6 +855,7 @@ class RecordAuditLog
             'recipients' => 'voter',
             'tribes' => 'tribe',
             'religions' => 'religion',
+            'assistance' => 'assistance type',
         ];
 
         return $map[$normalized] ?? $normalized;

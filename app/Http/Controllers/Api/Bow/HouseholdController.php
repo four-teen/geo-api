@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\Bow;
 use App\Http\Controllers\Controller;
 use App\Models\BowRecipient;
 use App\Support\BowScope;
+use App\Support\HouseholdDirectory;
 use App\Support\ResidenceCoordinates;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
@@ -23,9 +24,7 @@ class HouseholdController extends Controller
             'search' => ['nullable', 'string', 'max:100'],
         ]);
 
-        $query = DB::table('bow_tbl_households as households')
-            ->join('bow_tbl_recipients as heads', 'heads.recipient_id', '=', 'households.household_head_recipient_id');
-        BowScope::applyBarangayFilter($query, $request->user(), 'heads.barangay');
+        $query = HouseholdDirectory::query(BowScope::allowedBarangayIds($request->user()));
 
         $search = trim($validated['search'] ?? '');
         if ($search !== '') {
@@ -72,6 +71,36 @@ class HouseholdController extends Controller
                 'per_page' => $paginator->perPage(),
                 'total' => $paginator->total(),
             ],
+        ])->header('Cache-Control', 'private, no-store');
+    }
+
+    public function qrLabels(Request $request)
+    {
+        $validated = $request->validate([
+            'household_ids' => ['required', 'array', 'min:1', 'max:100'],
+            'household_ids.*' => ['required', 'integer', 'min:1', 'distinct'],
+        ]);
+        $ids = array_map('intval', $validated['household_ids']);
+        $labels = HouseholdDirectory::query(BowScope::allowedBarangayIds($request->user()))
+            ->whereIntegerInRaw('households.household_id', $ids)
+            ->leftJoin('bow_tbl_barangays as barangays', 'barangays.barangay_id', '=', 'heads.barangay')
+            ->leftJoin('bow_tbl_puroks as puroks', function ($join) {
+                $join->on('puroks.purok_id', '=', 'heads.purok')
+                    ->on('puroks.barangay_id', '=', 'heads.barangay');
+            })
+            ->get([
+                'households.household_id',
+                'heads.first_name', 'heads.middle_name', 'heads.last_name', 'heads.extension',
+                'heads.precinct_no', 'heads.phone_number', 'barangays.barangay_name', 'puroks.purok_name',
+            ])->keyBy('household_id');
+
+        if ($labels->count() !== count($ids)) {
+            throw new HttpException(404, 'Some selected households are unavailable. Refresh the list and select them again.');
+        }
+
+        return response()->json([
+            'success' => true,
+            'data' => array_values(array_map(fn (int $id) => $labels[$id], $ids)),
         ])->header('Cache-Control', 'private, no-store');
     }
 

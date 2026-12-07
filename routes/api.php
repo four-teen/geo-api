@@ -3,6 +3,7 @@
 use App\Http\Controllers\Api\Admin\AdminController;
 use App\Http\Controllers\Api\Admin\AccountManagementController;
 use App\Http\Controllers\Api\Admin\AuditLogController;
+use App\Http\Controllers\Api\Bow\AssistanceController;
 use App\Http\Controllers\Api\Bow\BarangayController;
 use App\Http\Controllers\Api\Bow\DashboardStatsController;
 use App\Http\Controllers\Api\Bow\HouseholdController;
@@ -57,11 +58,13 @@ Route::middleware(['auth:sanctum', 'active', 'password_changed'])->group(functio
             ->whereNumber('purok_id');
         Route::get('bow/religions', [ReligionController::class, 'index']);
         Route::get('bow/tribes', [TribeController::class, 'index']);
+        Route::get('bow/assistance', [AssistanceController::class, 'index']);
         Route::get('bow/recipients', [RecipientController::class, 'index']);
         Route::get('bow/voters', [RecipientController::class, 'index']);
         Route::get('bow/voters/map', [VoterMapController::class, 'index']);
         Route::get('bow/voters/{id}/household', [HouseholdController::class, 'show'])->whereNumber('id');
         Route::get('bow/households', [HouseholdController::class, 'index']);
+        Route::post('bow/households/qr-labels', [HouseholdController::class, 'qrLabels']);
         Route::get('bow/households/{id}', [HouseholdController::class, 'details'])->whereNumber('id');
     });
 
@@ -86,6 +89,8 @@ Route::middleware(['auth:sanctum', 'active', 'password_changed'])->group(functio
 
         Route::post('bow/religions', [ReligionController::class, 'store']);
 
+        Route::post('bow/assistance', [AssistanceController::class, 'store']);
+
         Route::post('bow/recipients', [RecipientController::class, 'store']);
 
         Route::post('bow/voters', [RecipientController::class, 'store']);
@@ -107,6 +112,9 @@ Route::middleware(['auth:sanctum', 'active', 'password_changed'])->group(functio
         Route::put('bow/religions/{id}', [ReligionController::class, 'update'])->whereNumber('id');
         Route::patch('bow/religions/{id}', [ReligionController::class, 'update'])->whereNumber('id');
 
+        Route::put('bow/assistance/{id}', [AssistanceController::class, 'update'])->whereNumber('id');
+        Route::patch('bow/assistance/{id}', [AssistanceController::class, 'update'])->whereNumber('id');
+
         Route::put('bow/recipients/{id}', [RecipientController::class, 'update'])->whereNumber('id');
         Route::patch('bow/recipients/{id}', [RecipientController::class, 'update'])->whereNumber('id');
 
@@ -127,6 +135,7 @@ Route::middleware(['auth:sanctum', 'active', 'password_changed'])->group(functio
         Route::delete('bow/precinct/{id}', [PrecinctController::class, 'destroy'])->whereNumber('id');
         Route::delete('bow/religions/{id}', [ReligionController::class, 'destroy'])->whereNumber('id');
         Route::delete('bow/tribes/{id}', [TribeController::class, 'destroy'])->whereNumber('id');
+        Route::delete('bow/assistance/{id}', [AssistanceController::class, 'destroy'])->whereNumber('id');
         Route::delete('bow/recipients/{id}', [RecipientController::class, 'destroy'])->whereNumber('id');
         Route::delete('bow/voters/{id}', [RecipientController::class, 'destroy'])->whereNumber('id');
     });

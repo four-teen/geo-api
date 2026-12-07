@@ -16,6 +16,7 @@ namespace App\Http\Controllers\Api\Bow;
 
 use App\Http\Controllers\Controller;
 use App\Support\BowScope;
+use App\Support\HouseholdDirectory;
 use App\Support\LoadProgress;
 use Closure;
 use Illuminate\Database\Query\Builder;
@@ -33,7 +34,7 @@ class DashboardStatsController extends Controller
     {
         if ($request->query('view') === 'coverage' && $request->boolean('stream')) {
             return LoadProgress::stream(
-                ['Reading voter totals…', 'Reading barangay coverage…'],
+                ['Reading voter totals…', 'Reading barangay coverage and household totals…'],
                 'Receiving dashboard data…',
                 fn (Closure $advance) => $this->loadVoterInsights($request, $advance)
             );
@@ -54,7 +55,7 @@ class DashboardStatsController extends Controller
             }
 
             $insights = Cache::remember(
-                "bow:dashboard:coverage:v2:{$scope}",
+                "bow:dashboard:coverage:v3:{$scope}",
                 self::COVERAGE_CACHE_SECONDS,
                 fn () => $this->buildVoterInsights($barangayIds, 'coverage', $advance)
             );
@@ -104,6 +105,8 @@ class DashboardStatsController extends Controller
         ];
 
         if ($ageRows === null) {
+            $insights['snapshot']['total_households'] = HouseholdDirectory::query($barangayIds)
+                ->count('households.household_id');
             $insights['barangay_distribution'] = $barangayDistribution->map(fn (array $row) => [
                 'barangay_id' => $row['barangay_id'],
                 'label' => $row['label'],

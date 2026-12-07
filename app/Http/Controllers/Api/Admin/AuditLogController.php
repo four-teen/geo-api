@@ -22,6 +22,8 @@ class AuditLogController extends BaseController
         ['value' => '/barangays', 'label' => 'Locations & Precincts'],
         ['value' => '/tribes', 'label' => 'Tribes'],
         ['value' => '/religions', 'label' => 'Religions'],
+        ['value' => '/assistance', 'label' => 'Assistance'],
+        ['value' => '/qr-reader', 'label' => 'QR Reader'],
     ];
 
     private ?array $logColumnMap = null;
