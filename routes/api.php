@@ -7,6 +7,7 @@ use App\Http\Controllers\Api\Bow\AssistanceController;
 use App\Http\Controllers\Api\Bow\BarangayController;
 use App\Http\Controllers\Api\Bow\DashboardStatsController;
 use App\Http\Controllers\Api\Bow\HouseholdController;
+use App\Http\Controllers\Api\Bow\HouseholdAssistanceController;
 use App\Http\Controllers\Api\Bow\PrecinctController;
 use App\Http\Controllers\Api\Bow\PurokController;
 use App\Http\Controllers\Api\Bow\PurokVoterReportController;
@@ -66,6 +67,7 @@ Route::middleware(['auth:sanctum', 'active', 'password_changed'])->group(functio
         Route::get('bow/households', [HouseholdController::class, 'index']);
         Route::post('bow/households/qr-labels', [HouseholdController::class, 'qrLabels']);
         Route::get('bow/households/{id}', [HouseholdController::class, 'details'])->whereNumber('id');
+        Route::get('bow/households/{id}/assistance-visits', [HouseholdAssistanceController::class, 'index'])->whereNumber('id');
     });
 
     Route::middleware('permission:bow.manage_geo')->group(function () {
@@ -122,6 +124,7 @@ Route::middleware(['auth:sanctum', 'active', 'password_changed'])->group(functio
         Route::patch('bow/voters/{id}', [RecipientController::class, 'update'])->whereNumber('id');
         Route::put('bow/voters/{id}/household', [HouseholdController::class, 'update'])->whereNumber('id');
         Route::patch('bow/households/{id}/location', [HouseholdController::class, 'updateLocation'])->whereNumber('id');
+        Route::post('bow/households/{id}/assistance-visits', [HouseholdAssistanceController::class, 'store'])->whereNumber('id');
         Route::post('bow/voters/{id}/sms', [VoterSmsController::class, 'store'])
             ->whereNumber('id')
             ->middleware('throttle:10,1');
