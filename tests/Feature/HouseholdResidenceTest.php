@@ -6,6 +6,8 @@ use App\Models\User;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Str;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 
@@ -24,6 +26,8 @@ class HouseholdResidenceTest extends TestCase
             '2026_08_05_000002_add_house_picture_to_bow_tbl_recipients_table.php',
             '2026_08_05_000003_add_residence_coordinates_to_bow_tbl_recipients_table.php',
             '2026_08_06_000001_add_household_residence_coordinates.php',
+            '2026_12_07_000001_create_bow_tbl_assistance_types.php',
+            '2026_12_08_000001_create_household_assistance_visits.php',
         ] as $migration) {
             (require database_path('migrations/' . $migration))->up();
         }
@@ -205,6 +209,80 @@ class HouseholdResidenceTest extends TestCase
             ->assertOk()->assertJsonPath('data.0.household_id', $first);
         $this->postJson('/api/bow/households/qr-labels', ['household_ids' => [$first, $second]])
             ->assertNotFound()->assertDontSee('09234567890');
+    }
+
+    public function test_assistance_visit_records_multiple_items_and_retries_without_duplicates(): void
+    {
+        $this->voter(1, 1);
+        $this->voter(2, 1);
+        $household = $this->createHousehold(1, [2]);
+        $url = "/api/bow/households/$household/assistance-visits";
+        $this->travelTo(Carbon::parse('2026-12-08 01:15:00', 'Asia/Manila'));
+        $visit = [
+            'request_id' => (string) Str::uuid(),
+            'items' => [
+                ['assistance_id' => 2, 'amount' => '1000.50'],
+                ['assistance_id' => 5, 'recipient_id' => 2, 'quantity' => 1],
+            ],
+        ];
+
+        $id = $this->postJson($url, $visit)->assertCreated()
+            ->assertJsonPath('data.recorded_at', '2026-12-07T17:15:00+00:00')
+            ->assertJsonPath('data.recorded_by_name', 'Staff #10')
+            ->assertJsonPath('data.items.0.recipient', 'Household')
+            ->assertJsonPath('data.items.0.amount', '1000.50')
+            ->assertJsonPath('data.items.1.recipient', 'Test Voter 2')
+            ->assertJsonPath('data.items.1.quantity', 1)->json('data.id');
+
+        DB::table('bow_tbl_assistance_types')->where('assistance_id', 2)->update(['assistance_name' => 'Cash grant', 'status' => 'INACTIVE']);
+        $this->postJson($url, $visit)->assertOk()->assertJsonPath('data.id', $id)
+            ->assertJsonPath('data.items.0.assistance_name', 'Financial assistance');
+        $edited = $visit;
+        $edited['items'][0]['amount'] = '3.00';
+        $this->postJson($url, $edited)->assertConflict();
+        $this->assertDatabaseCount('bow_tbl_household_assistance_visits', 1);
+        $this->assertDatabaseCount('bow_tbl_household_assistance_items', 2);
+
+        $this->travelTo(Carbon::parse('2026-12-08 09:00:00', 'Asia/Manila'));
+        $latestId = $this->postJson($url, [
+            'request_id' => (string) Str::uuid(),
+            'items' => [['assistance_id' => 5, 'quantity' => 2]],
+        ])->assertCreated()->json('data.id');
+        $this->getJson($url)->assertOk()->assertJsonPath('can_record', true)
+            ->assertJsonPath('data.0.id', $latestId)->assertJsonPath('data.1.id', $id);
+    }
+
+    public function test_assistance_visit_respects_permissions_and_rejects_the_entire_invalid_visit(): void
+    {
+        $this->voter(1, 1);
+        $this->voter(2, 2);
+        $this->voter(3, 1);
+        $household = $this->createHousehold(1, [2]);
+        $url = "/api/bow/households/$household/assistance-visits";
+        $payload = ['request_id' => (string) Str::uuid(), 'items' => [['assistance_id' => 1, 'recipient_id' => 2]]];
+        $this->postJson($url, $payload)->assertCreated();
+        $outside = $this->createHousehold(3, []);
+        $date = (string) Str::uuid();
+        $this->postJson($url, ['request_id' => $date, 'items' => [
+            ['assistance_id' => 1], ['assistance_id' => 1, 'recipient_id' => 3],
+        ]])->assertUnprocessable()->assertJsonValidationErrors('items.1.recipient_id');
+        DB::table('bow_tbl_assistance_types')->where('assistance_id', 2)->update(['status' => 'INACTIVE']);
+        $this->postJson($url, ['request_id' => $date, 'items' => [
+            ['assistance_id' => 1], ['assistance_id' => 2],
+        ]])->assertUnprocessable()->assertJsonValidationErrors('items.1.assistance_id');
+
+        $this->signIn('staff', 'bow.edit_geo');
+        $this->getJson("/api/bow/households/$outside/assistance-visits")->assertNotFound();
+        $this->postJson($url, $payload)->assertNotFound();
+        DB::table('user_barangays')->insert(['user_id' => 10, 'barangay_id' => 1]);
+        $this->getJson($url)->assertOk()->assertJsonPath('data.0.items.0.recipient', 'Restricted household member');
+        $this->postJson($url, ['request_id' => $date, 'items' => $payload['items']])
+            ->assertUnprocessable()->assertJsonValidationErrors('items.0.recipient_id');
+        $this->signIn('viewer', 'bow.view_geo');
+        $this->getJson($url)->assertOk()->assertJsonPath('can_record', false);
+        $this->postJson($url, $payload)->assertForbidden();
+        $this->assertDatabaseCount('bow_tbl_household_assistance_visits', 1);
+        $this->assertDatabaseCount('bow_tbl_household_assistance_items', 1);
     }
 
     private function signIn(string $role, string $permission = ''): void
