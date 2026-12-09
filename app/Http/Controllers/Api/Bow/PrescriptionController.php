@@ -10,7 +10,7 @@ use Illuminate\Validation\ValidationException;
 
 /**
  * ============================================================================
- * BOTIKA ON WHEELS – PRESCRIPTION CONTROLLER
+ * GEO TAG APP – PRESCRIPTION CONTROLLER
  * ----------------------------------------------------------------------------
  * PURPOSE:
  * - Handles prescription-related API endpoints

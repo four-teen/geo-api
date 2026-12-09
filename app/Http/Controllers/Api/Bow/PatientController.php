@@ -2,7 +2,7 @@
 
 /**
  * ============================================================================
- * BOTIKA ON WHEELS – PATIENT CONTROLLER
+ * GEO TAG APP – PATIENT CONTROLLER
  * ----------------------------------------------------------------------------
  * Endpoint Prefix : /api/bow/patient
  * Pattern         : same as Barangay & Purok

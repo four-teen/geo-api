@@ -2,7 +2,7 @@
 
 /**
  * ============================================================================
- * BOTIKA ON WHEELS – PATIENTS TABLE MIGRATION
+ * GEO TAG APP – PATIENTS TABLE MIGRATION
  * ----------------------------------------------------------------------------
  * Table : bow_tbl_patients
  * Notes :

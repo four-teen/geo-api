@@ -2,7 +2,7 @@
 
 /**
  * ============================================================================
- * BOTIKA ON WHEELS – PUROK CONTROLLER
+ * GEO TAG APP – PUROK CONTROLLER
  * ----------------------------------------------------------------------------
  * Endpoint Prefix : /api/bow/purok
  * Methods:
