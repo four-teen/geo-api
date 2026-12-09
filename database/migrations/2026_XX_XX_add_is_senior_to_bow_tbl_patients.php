@@ -2,7 +2,7 @@
 
 /**
  * ============================================================================
- * BOTIKA ON WHEELS – ADD SENIOR CITIZEN FLAG TO PATIENTS
+ * GEO TAG APP – ADD SENIOR CITIZEN FLAG TO PATIENTS
  * ----------------------------------------------------------------------------
  * Table  : bow_tbl_patients
  * Column : is_senior (manual flag, NOT computed)

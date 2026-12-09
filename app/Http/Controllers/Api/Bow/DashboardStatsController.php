@@ -2,7 +2,7 @@
 
 /**
  * ============================================================================
- * BOTIKA ON WHEELS – DASHBOARD STATS CONTROLLER
+ * GEO TAG APP – DASHBOARD STATS CONTROLLER
  * ----------------------------------------------------------------------------
  * File        : DashboardStatsController.php
  * Location    : /app/Http/Controllers/Api/Bow/

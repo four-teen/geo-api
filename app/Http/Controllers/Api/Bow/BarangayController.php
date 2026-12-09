@@ -2,7 +2,7 @@
 
 /**
  * ============================================================================
- * BOTIKA ON WHEELS – BARANGAY CONTROLLER
+ * GEO TAG APP – BARANGAY CONTROLLER
  * ----------------------------------------------------------------------------
  * Endpoint Prefix : /api/bow/barangay
  * Methods:

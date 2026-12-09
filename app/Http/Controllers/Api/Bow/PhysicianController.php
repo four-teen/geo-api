@@ -2,7 +2,7 @@
 
 /**
  * ============================================================================
- * BOTIKA ON WHEELS – PHYSICIAN CONTROLLER
+ * GEO TAG APP – PHYSICIAN CONTROLLER
  * ----------------------------------------------------------------------------
  * Endpoint Prefix : /api/bow/physician
  * Pattern         : same style as PatientController
