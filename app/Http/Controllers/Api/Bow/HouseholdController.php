@@ -6,7 +6,9 @@ use App\Http\Controllers\Controller;
 use App\Models\BowRecipient;
 use App\Support\BowScope;
 use App\Support\HouseholdDirectory;
+use App\Support\HouseholdWork;
 use App\Support\ResidenceCoordinates;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
@@ -22,12 +24,33 @@ class HouseholdController extends Controller
             'page' => ['nullable', 'integer', 'min:1'],
             'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
             'search' => ['nullable', 'string', 'max:100'],
+            'search_members' => ['nullable', 'boolean'],
         ]);
 
-        $query = HouseholdDirectory::query(BowScope::allowedBarangayIds($request->user()));
+        $scope = BowScope::allowedBarangayIds($request->user());
+        $query = HouseholdDirectory::query($scope);
 
         $search = trim($validated['search'] ?? '');
-        if ($search !== '') {
+        $matchingMembers = null;
+        if ($search !== '' && !empty($validated['search_members'])) {
+            if (preg_match('/^(?:household\s+)?#?\s*(\d+)$/iD', $search, $number)) {
+                $query->where('households.household_id', (int) $number[1]);
+            } else {
+                $words = preg_split('/[\s,]+/u', $search, -1, PREG_SPLIT_NO_EMPTY) ?: [$search];
+                $matchingMembers = DB::table('bow_tbl_household_members as membership')
+                    ->join('bow_tbl_recipients as voters', 'voters.recipient_id', '=', 'membership.recipient_id')
+                    ->whereColumn('membership.household_id', 'households.household_id')
+                    ->whereColumn('membership.recipient_id', '<>', 'households.household_head_recipient_id')
+                    ->select('membership.recipient_id');
+                if ($scope !== null) {
+                    $matchingMembers->whereIntegerInRaw('voters.barangay', $scope);
+                }
+                $this->matchDirectoryName($matchingMembers, 'voters', $words);
+                $query->where(fn (Builder $match) => $match
+                    ->where(fn (Builder $head) => $this->matchDirectoryName($head, 'heads', $words))
+                    ->addWhereExistsQuery($matchingMembers, 'or'));
+            }
+        } elseif ($search !== '') {
             foreach (preg_split('/\s+/', $search) as $word) {
                 $query->where(function ($match) use ($word) {
                     $match->where('heads.first_name', 'like', "%{$word}%")
@@ -40,12 +63,12 @@ class HouseholdController extends Controller
             }
         }
 
-        $paginator = (clone $query)
+        $listing = (clone $query)
             ->leftJoin('bow_tbl_barangays as barangays', 'barangays.barangay_id', '=', 'heads.barangay')
             ->orderBy('heads.last_name')
             ->orderBy('heads.first_name')
             ->orderBy('households.household_id')
-            ->paginate($validated['per_page'] ?? 20, [
+            ->select([
                 'households.household_id',
                 'heads.first_name',
                 'heads.middle_name',
@@ -53,18 +76,26 @@ class HouseholdController extends Controller
                 'heads.extension',
                 'heads.profile_picture',
                 'barangays.barangay_name',
-            ], 'page', $validated['page'] ?? 1);
+            ]);
+        if ($matchingMembers !== null) {
+            $listing->addSelect(['matching_member_id' => (clone $matchingMembers)->orderBy('membership.recipient_id')->limit(1)]);
+        }
+        $paginator = $listing->paginate($validated['per_page'] ?? 20, ['*'], 'page', $validated['page'] ?? 1);
+        $rows = $paginator->getCollection();
+        if ($matchingMembers !== null) {
+            $this->attachDirectoryMatches($rows, $scope);
+        }
 
-        $totalVoters = $search === '' ? BowScope::applyBarangayFilter($query
+        $totalVoters = $search === '' ? $query
             ->join('bow_tbl_household_members as members', 'members.household_id', '=', 'households.household_id')
-            ->join('bow_tbl_recipients as voters', 'voters.recipient_id', '=', 'members.recipient_id'),
-            $request->user(), 'voters.barangay')
+            ->join('bow_tbl_recipients as voters', 'voters.recipient_id', '=', 'members.recipient_id')
+            ->when($scope !== null, fn (Builder $members) => $members->whereIntegerInRaw('voters.barangay', $scope))
             ->distinct()
             ->count('members.recipient_id') : null;
 
         return response()->json([
             'success' => true,
-            'data' => $paginator->items(),
+            'data' => $rows->all(),
             'total_voters' => $totalVoters,
             'pagination' => [
                 'current_page' => $paginator->currentPage(),
@@ -72,6 +103,35 @@ class HouseholdController extends Controller
                 'total' => $paginator->total(),
             ],
         ])->header('Cache-Control', 'private, no-store');
+    }
+
+    private function matchDirectoryName(Builder $query, string $alias, array $words): void
+    {
+        foreach ($words as $word) {
+            $pattern = '%' . strtr($word, ['!' => '!!', '%' => '!%', '_' => '!_']) . '%';
+            $query->where(fn (Builder $name) => $name
+                ->whereRaw("$alias.first_name LIKE ? ESCAPE '!'", [$pattern])
+                ->orWhereRaw("$alias.middle_name LIKE ? ESCAPE '!'", [$pattern])
+                ->orWhereRaw("$alias.last_name LIKE ? ESCAPE '!'", [$pattern])
+                ->orWhereRaw("$alias.extension LIKE ? ESCAPE '!'", [$pattern]));
+        }
+    }
+
+    private function attachDirectoryMatches(Collection $rows, ?array $scope): void
+    {
+        $memberIds = $rows->pluck('matching_member_id')->filter()->unique()->all();
+        $members = $memberIds === [] ? collect() : DB::table('bow_tbl_household_members as membership')
+            ->join('bow_tbl_recipients as voters', 'voters.recipient_id', '=', 'membership.recipient_id')
+            ->whereIntegerInRaw('membership.recipient_id', $memberIds)
+            ->when($scope !== null, fn (Builder $match) => $match->whereIntegerInRaw('voters.barangay', $scope))
+            ->get(['membership.household_id', 'voters.recipient_id', 'voters.first_name', 'voters.middle_name',
+                'voters.last_name', 'voters.extension'])->keyBy('recipient_id');
+
+        foreach ($rows as $row) {
+            $member = $members->get($row->matching_member_id);
+            $row->matching_member = $member && (int) $member->household_id === (int) $row->household_id ? $member : null;
+            unset($row->matching_member_id);
+        }
     }
 
     public function qrLabels(Request $request)
@@ -179,7 +239,19 @@ class HouseholdController extends Controller
             $location['location_captured_at'] = $capturedAt
                 ? Carbon::parse($capturedAt)->setTimezone(config('app.timezone'))->toDateTimeString()
                 : null;
+            $location['latitude'] = round($location['latitude'], 7);
+            $location['longitude'] = round($location['longitude'], 7);
+            $previousPoint = ResidenceCoordinates::fromRecord((object) [
+                'latitude' => $household->latitude,
+                'longitude' => $household->longitude,
+            ]);
             DB::table('bow_tbl_households')->where('household_id', $id)->update($location + ['updated_at' => now()]);
+            if ($previousPoint === null) {
+                HouseholdWork::record($id, $request->user(), $head, HouseholdWork::TAGGED);
+            } elseif ($previousPoint['latitude'] !== $location['latitude'] || $previousPoint['longitude'] !== $location['longitude']) {
+                HouseholdWork::record($id, $request->user(), $head, HouseholdWork::CORRECTED);
+            }
+
             return ResidenceCoordinates::fromRecord(DB::table('bow_tbl_households')->where('household_id', $id)->first());
         }, 3);
 
@@ -219,7 +291,7 @@ class HouseholdController extends Controller
             ->whereIn('recipient_id', $membersByRecipientId->keys()->push($recipient->recipient_id)->unique()->all())
             ->orderBy('recipient_id')
             ->lockForUpdate()
-            ->get(['recipient_id', 'barangay']);
+            ->get(['recipient_id', 'barangay', 'first_name', 'middle_name', 'last_name', 'extension']);
         $lockedHead = $lockedRecipients->firstWhere('recipient_id', $recipient->recipient_id);
         abort_if(!$lockedHead, 404, 'Voter not found.');
         $this->ensureRecipientAccess($request, $lockedHead);
@@ -316,6 +388,9 @@ class HouseholdController extends Controller
             'updated_at' => $now,
         ])->values()->all();
         DB::table('bow_tbl_household_members')->upsert($rows, ['recipient_id'], ['relationship_to_head', 'updated_at']);
+        if (!$existingHouseholdId) {
+            HouseholdWork::record($householdId, $request->user(), $lockedHead, HouseholdWork::CREATED);
+        }
 
         return (int) $householdId;
     }
@@ -369,6 +444,7 @@ class HouseholdController extends Controller
                     ? 'Household head'
                     : (string) ($relationships[$recipientId] ?? 'Other'),
                 'is_head' => $recipientId === $headRecipientId,
+                'is_deceased' => (bool) $recipient->is_deceased,
             ];
             if ($details && $canEditLocation && $location === null && $recipient->legacy_location_retired_at === null) {
                 $member['legacy_location'] = ResidenceCoordinates::fromRecord($recipient);

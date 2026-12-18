@@ -7,10 +7,13 @@ use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Laravel\Sanctum\Sanctum;
+use Tests\RegistersVoterRequests;
 use Tests\TestCase;
 
 class VoterDuplicateCheckTest extends TestCase
 {
+    use RegistersVoterRequests;
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -28,6 +31,7 @@ class VoterDuplicateCheckTest extends TestCase
             '2026_08_05_000002_add_house_picture_to_bow_tbl_recipients_table.php',
             '2026_08_05_000003_add_residence_coordinates_to_bow_tbl_recipients_table.php',
             '2026_08_06_000001_add_household_residence_coordinates.php',
+            '2026_12_18_000002_create_household_work_events.php',
         ] as $migration) {
             (require database_path('migrations/' . $migration))->up();
         }
@@ -58,7 +62,7 @@ class VoterDuplicateCheckTest extends TestCase
     {
         $this->voter(1, ['first_name' => 'José Antonio', 'middle_name' => 'De La Paz']);
 
-        $this->postJson('/api/bow/voters', $this->form([
+        $this->registerVoter('/api/bow/voters', $this->form([
             'first_name' => 'CRUZ', 'middle_name' => 'DE-LA PAZ', 'last_name' => 'Josè Antnio', 'barangay_id' => 2,
             'duplicate_review_token' => 'client-claimed-reviewed',
         ]))->assertStatus(409)
@@ -77,9 +81,9 @@ class VoterDuplicateCheckTest extends TestCase
     {
         $this->voter(1, ['voters_id_number' => 'TEST-12345', 'birthdate' => null]);
         foreach (['/api/bow/voters', '/api/bow/recipients'] as $route) {
-            $this->postJson($route, $this->form([
-                'first_name' => 'Unrelated', 'middle_name' => null, 'last_name' => 'Person',
-                'birthdate' => null, 'voters_id_number' => 'test 12345', 'barangay_id' => 2,
+            $this->registerVoter($route, $this->form([
+                'first_name' => 'Unrelated', 'middle_name' => '__NONE__', 'last_name' => 'Person',
+                'voters_id_number' => 'test 12345', 'barangay_id' => 2,
             ]))->assertStatus(409)
                 ->assertJsonPath('matches.0.voter_id_match', true)
                 ->assertJsonPath('matches.0.blocked', true)
@@ -92,7 +96,7 @@ class VoterDuplicateCheckTest extends TestCase
     {
         $this->voter(1, ['birthdate' => '1983-04-23', 'purok' => 10]);
         $form = $this->form(['purok_id' => 10]);
-        $response = $this->postJson('/api/bow/voters', $form)->assertStatus(409)
+        $response = $this->registerVoter('/api/bow/voters', $form)->assertStatus(409)
             ->assertJsonPath('matches.0.blocked', false)
             ->assertJsonPath('matches.0.location_match', 2)
             ->assertJsonPath('matches.0.birthdate_match', false);
@@ -101,18 +105,18 @@ class VoterDuplicateCheckTest extends TestCase
         $this->assertDatabaseCount('bow_tbl_recipients', 1);
 
         $this->signIn(20);
-        $this->postJson('/api/bow/voters', $form + ['duplicate_review_token' => $token])->assertStatus(409);
+        $this->registerVoter('/api/bow/voters', $form + ['duplicate_review_token' => $token])->assertStatus(409);
         $this->signIn(10);
-        $this->postJson('/api/bow/voters', $this->form(['barangay_id' => 2]) + [
+        $this->registerVoter('/api/bow/voters', $this->form(['barangay_id' => 2]) + [
             'duplicate_review_token' => $token,
         ])->assertStatus(409);
 
         $this->voter(2, ['birthdate' => '1995-04-23']);
-        $currentToken = $this->postJson('/api/bow/voters', $form + ['duplicate_review_token' => $token])
+        $currentToken = $this->registerVoter('/api/bow/voters', $form + ['duplicate_review_token' => $token])
             ->assertStatus(409)->assertJsonCount(2, 'matches')->json('review_token');
 
-        $this->postJson('/api/bow/voters', $form + ['duplicate_review_token' => $currentToken])->assertCreated();
-        $this->postJson('/api/bow/voters', $form + ['duplicate_review_token' => $currentToken])
+        $this->registerVoter('/api/bow/voters', $form + ['duplicate_review_token' => $currentToken])->assertCreated();
+        $this->registerVoter('/api/bow/voters', $form + ['duplicate_review_token' => $currentToken])
             ->assertStatus(409)->assertJsonPath('review_token', null);
         $this->assertDatabaseCount('bow_tbl_recipients', 3);
     }
@@ -121,7 +125,7 @@ class VoterDuplicateCheckTest extends TestCase
     {
         $this->voter(1);
 
-        $this->postJson('/api/bow/voters', $this->form([
+        $this->registerVoter('/api/bow/voters', $this->form([
             'first_name' => 'Alberto', 'middle_name' => 'Reyes', 'last_name' => 'Cruz',
         ]))->assertCreated();
         $this->assertDatabaseCount('bow_tbl_recipients', 2);
@@ -133,10 +137,10 @@ class VoterDuplicateCheckTest extends TestCase
             $this->voter($id, ['birthdate' => (1900 + $id) . '-04-23']);
         }
 
-        $token = $this->postJson('/api/bow/voters', $this->form())->assertStatus(409)
+        $token = $this->registerVoter('/api/bow/voters', $this->form())->assertStatus(409)
             ->assertJsonCount(30, 'matches')->json('review_token');
         $this->assertNotEmpty($token);
-        $this->postJson('/api/bow/voters', $this->form(['duplicate_review_token' => $token]))->assertCreated();
+        $this->registerVoter('/api/bow/voters', $this->form(['duplicate_review_token' => $token]))->assertCreated();
     }
 
     public function test_cross_barangay_conflicts_never_disclose_restricted_records(): void
@@ -145,7 +149,7 @@ class VoterDuplicateCheckTest extends TestCase
         DB::table('user_barangays')->insert(['user_id' => 10, 'barangay_id' => 1]);
         $this->signIn(10, 'staff');
 
-        $this->postJson('/api/bow/voters', $this->form())
+        $this->registerVoter('/api/bow/voters', $this->form())
             ->assertStatus(409)
             ->assertJsonPath('matches', [])
             ->assertJsonPath('match_count', null)

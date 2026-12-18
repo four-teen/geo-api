@@ -8,6 +8,7 @@ use App\Models\BowPurok;
 use App\Models\BowRecipient;
 use App\Services\Bow\VoterDuplicateCheck;
 use App\Support\BowScope;
+use App\Support\HouseholdWork;
 use App\Support\LoadProgress;
 use Closure;
 use Illuminate\Database\Eloquent\Builder;
@@ -23,10 +24,13 @@ use Symfony\Component\HttpKernel\Exception\HttpException;
 
 class RecipientController extends Controller
 {
+    private const NO_REGISTRATION_VALUE = '__NONE__';
+
     public function index(Request $request)
     {
         $validated = $request->validate([
             'search' => ['nullable', 'string', 'max:120'],
+            'search_by' => ['nullable', Rule::in(['identity'])],
             'status' => ['nullable', 'string', 'max:50'],
             'barangay' => ['nullable', 'string', 'max:200'],
             'purok' => ['nullable', 'string', 'max:200'],
@@ -92,8 +96,12 @@ class RecipientController extends Controller
             $query->where('bow_tbl_recipients.precinct_no', (string) $validated['precinct_no']);
         }
 
-        if (!empty($validated['search'])) {
-            $keyword = trim((string) $validated['search']);
+        $keyword = trim((string) ($validated['search'] ?? ''));
+        $identityOnly = ($validated['search_by'] ?? null) === 'identity';
+        $hasSearch = $identityOnly ? $keyword !== '' : !empty($validated['search']);
+        if ($identityOnly && $hasSearch) {
+            $this->applyIdentitySearch($query, $keyword);
+        } elseif ($hasSearch) {
             $query->where(function (Builder $inner) use ($keyword) {
                 $inner->where('bow_tbl_recipients.first_name', 'like', "%{$keyword}%")
                     ->orWhere('bow_tbl_recipients.middle_name', 'like', "%{$keyword}%")
@@ -115,7 +123,7 @@ class RecipientController extends Controller
             });
         }
 
-        $hasFilters = !empty($validated['status']) || !empty($validated['precinct_no']) || !empty($validated['search'])
+        $hasFilters = !empty($validated['status']) || !empty($validated['precinct_no']) || $hasSearch
             || !$this->isIgnoredFilterValue($barangayFilter) || !$this->isIgnoredFilterValue($purokFilter);
         $filteredCount = $hasFilters ? (clone $query)->count() : $totalCount;
         $advance?->__invoke();
@@ -223,50 +231,53 @@ class RecipientController extends Controller
     public function store(Request $request, VoterDuplicateCheck $duplicates)
     {
         $validated = $request->validate([
-            'precinct_no' => ['nullable', 'string', 'max:100'],
-            'voters_id_number' => ['nullable', 'string', 'max:120'],
+            'precinct_no' => ['required', 'string', 'max:100'],
+            'voters_id_number' => ['required', 'string', 'max:120'],
             'first_name' => ['required', 'string', 'max:150'],
-            'middle_name' => ['nullable', 'string', 'max:150'],
+            'middle_name' => ['required', 'string', 'max:150'],
             'last_name' => ['required', 'string', 'max:150'],
-            'extension' => ['nullable', 'string', 'max:50'],
-            'birthdate' => ['nullable', 'date'],
-            'occupation' => ['nullable', 'string', 'max:200'],
-            'barangay_id' => ['required', 'integer', 'min:0'],
-            'purok_id' => ['nullable', 'integer', 'min:0'],
-            'marital_status' => ['nullable', 'string', 'max:50'],
-            'phone_number' => ['nullable', 'string', 'max:50'],
-            'religion' => ['nullable', 'string', 'max:100'],
-            'tribe_id' => ['nullable', 'integer', 'min:1', 'exists:bow_tbl_tribes,tribe_id'],
-            'sex' => ['nullable', 'string', 'max:20'],
-            'profile_picture' => ['nullable', 'image', 'max:3072'],
-            'house_picture' => ['nullable', 'image', 'max:3072'],
-            'household_action' => ['nullable', Rule::in(['join', 'create'])],
+            'extension' => ['required', 'string', 'max:50'],
+            'birthdate' => ['required', 'date'],
+            'occupation' => ['required', 'string', 'max:200'],
+            'barangay_id' => ['required', 'integer', 'min:1'],
+            'purok_id' => ['required', 'integer', 'min:0'],
+            'marital_status' => ['required', 'string', 'max:50'],
+            'phone_number' => ['required', 'string', 'max:50'],
+            'religion' => ['required', 'string', 'max:100'],
+            'tribe_id' => ['required', 'integer', 'min:0',
+                Rule::when($request->integer('tribe_id') > 0, [Rule::exists('bow_tbl_tribes', 'tribe_id')])],
+            'sex' => ['required', 'string', 'max:20'],
+            'profile_picture' => ['required', 'image', 'max:3072'],
+            'house_picture' => ['required', 'image', 'max:3072'],
+            'household_action' => ['required', Rule::in(['join', 'create'])],
             'household_id' => ['required_if:household_action,join', 'nullable', 'integer', 'min:1',
                 Rule::when($request->input('household_action') === 'join', [Rule::exists('bow_tbl_households', 'household_id')])],
-            'relationship_to_head' => ['nullable', 'string', 'max:80'],
-            'status' => ['nullable', 'string', 'max:50'],
+            'relationship_to_head' => ['required_if:household_action,join', 'nullable', 'string', 'max:80'],
+            'status' => ['required', 'string', 'max:50'],
             'duplicate_review_token' => ['nullable', 'string', 'max:512'],
         ]);
 
         $location = $this->resolveRecipientLocationSelection($request, $validated);
+        $optionalValue = static fn (string $field): ?string =>
+            $validated[$field] === self::NO_REGISTRATION_VALUE ? null : $validated[$field];
 
         $payload = [
-            'precinct_no' => $validated['precinct_no'] ?? null,
-            'voters_id_number' => $validated['voters_id_number'] ?? null,
+            'precinct_no' => $validated['precinct_no'],
+            'voters_id_number' => $validated['voters_id_number'],
             'first_name' => $validated['first_name'],
-            'middle_name' => $validated['middle_name'] ?? null,
+            'middle_name' => $optionalValue('middle_name'),
             'last_name' => $validated['last_name'],
-            'extension' => $validated['extension'] ?? null,
-            'birthdate' => isset($validated['birthdate']) ? date('Y-m-d', strtotime($validated['birthdate'])) : null,
-            'occupation' => $validated['occupation'] ?? null,
+            'extension' => $optionalValue('extension'),
+            'birthdate' => date('Y-m-d', strtotime($validated['birthdate'])),
+            'occupation' => $validated['occupation'],
             'barangay' => $location['barangay_id'],
             'purok' => $location['purok_id'],
-            'marital_status' => $validated['marital_status'] ?? null,
-            'phone_number' => $validated['phone_number'] ?? null,
-            'religion' => $validated['religion'] ?? null,
-            'tribe_id' => $this->normalizeLocationId($validated['tribe_id'] ?? null),
-            'sex' => $validated['sex'] ?? null,
-            'status' => $this->normalizeVoterStatus($validated['status'] ?? 'ACTIVE'),
+            'marital_status' => $validated['marital_status'],
+            'phone_number' => $optionalValue('phone_number'),
+            'religion' => $optionalValue('religion'),
+            'tribe_id' => $this->normalizeLocationId($validated['tribe_id']),
+            'sex' => $validated['sex'],
+            'status' => $this->normalizeVoterStatus($validated['status']),
             'profile_picture' => null,
             'house_picture' => null,
         ];
@@ -328,6 +339,7 @@ class RecipientController extends Controller
             'remove_profile_picture' => ['nullable', 'boolean'],
             'house_picture' => ['nullable', 'image', 'max:3072'],
             'remove_house_picture' => ['nullable', 'boolean'],
+            'is_deceased' => ['sometimes', 'boolean'],
             'household_action' => ['nullable', Rule::in(['join', 'create', 'detach'])],
             'household_id' => ['required_if:household_action,join', 'nullable', 'integer', 'min:1'],
             'relationship_to_head' => ['nullable', 'string', 'max:80'],
@@ -354,6 +366,9 @@ class RecipientController extends Controller
             'sex' => $validated['sex'] ?? null,
             'status' => $this->normalizeVoterStatus($validated['status'] ?? (string) $recipient->status),
         ];
+        if (array_key_exists('is_deceased', $validated)) {
+            $payload['is_deceased'] = (bool) $validated['is_deceased'];
+        }
 
         $removeOldPicture = false;
         if ($request->hasFile('profile_picture')) {
@@ -540,6 +555,7 @@ class RecipientController extends Controller
             'tribe_id' => $tribeId,
             'tribe_name' => $tribeName !== '' ? $tribeName : null,
             'is_unassigned' => $barangayId === null,
+            'is_deceased' => (bool) $recipient->is_deceased,
             'full_name' => $fullName,
             'profile_picture_url' => $this->resolveProfilePictureUrl($recipient->profile_picture),
             'house_picture_url' => $this->resolveProfilePictureUrl($recipient->house_picture),
@@ -667,6 +683,9 @@ class RecipientController extends Controller
             'created_at' => $now,
             'updated_at' => $now,
         ]);
+        if ($action === 'create') {
+            HouseholdWork::record($householdId, $request->user(), $recipient, HouseholdWork::CREATED);
+        }
     }
 
     private function detachRecipientFromHousehold(int $recipientId, bool $allowHeadReplacement = true): void
@@ -709,6 +728,33 @@ class RecipientController extends Controller
                 ->where('recipient_id', $remainingMemberId)
                 ->update(['relationship_to_head' => 'Household head', 'updated_at' => now()]);
         }
+    }
+
+    private function applyIdentitySearch(Builder $query, string $keyword): void
+    {
+        $nameParts = preg_split('/[\s,]+/u', $keyword, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+        $compactId = preg_replace('/[\s-]+/u', '', $keyword) ?? $keyword;
+        $literalLike = static fn (string $value): string => '%' . strtr($value, ['!' => '!!', '%' => '!%', '_' => '!_']) . '%';
+
+        $query->where(function (Builder $identity) use ($nameParts, $compactId, $literalLike) {
+            $identity->whereRaw(
+                "REPLACE(REPLACE(bow_tbl_recipients.voters_id_number, ' ', ''), '-', '') LIKE ? ESCAPE '!'",
+                [$literalLike($compactId !== '' ? $compactId : $keyword)]
+            );
+            if ($nameParts !== []) {
+                $identity->orWhere(function (Builder $name) use ($nameParts, $literalLike) {
+                    foreach ($nameParts as $part) {
+                        $pattern = $literalLike($part);
+                        $name->where(function (Builder $field) use ($pattern) {
+                            $field->whereRaw("bow_tbl_recipients.first_name LIKE ? ESCAPE '!'", [$pattern])
+                                ->orWhereRaw("bow_tbl_recipients.middle_name LIKE ? ESCAPE '!'", [$pattern])
+                                ->orWhereRaw("bow_tbl_recipients.last_name LIKE ? ESCAPE '!'", [$pattern])
+                                ->orWhereRaw("bow_tbl_recipients.extension LIKE ? ESCAPE '!'", [$pattern]);
+                        });
+                    }
+                });
+            }
+        });
     }
 
     private function recipientListQuery(Builder $recipients): Builder
