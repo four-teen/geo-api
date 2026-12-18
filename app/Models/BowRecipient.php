@@ -42,10 +42,12 @@ class BowRecipient extends Model
         'location_accuracy_meters',
         'location_captured_at',
         'status',
+        'is_deceased',
     ];
 
     protected $casts = [
         'birthdate' => 'date:Y-m-d',
+        'is_deceased' => 'boolean',
         'barangay' => 'integer',
         'purok' => 'integer',
         'tribe_id' => 'integer',

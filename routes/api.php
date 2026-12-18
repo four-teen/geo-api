@@ -3,6 +3,7 @@
 use App\Http\Controllers\Api\Admin\AdminController;
 use App\Http\Controllers\Api\Admin\AccountManagementController;
 use App\Http\Controllers\Api\Admin\AuditLogController;
+use App\Http\Controllers\Api\Admin\HouseholdWorkReportController;
 use App\Http\Controllers\Api\Bow\AssistanceController;
 use App\Http\Controllers\Api\Bow\BarangayController;
 use App\Http\Controllers\Api\Bow\DashboardStatsController;
@@ -35,6 +36,9 @@ Route::middleware(['auth:sanctum', 'active'])->controller(AdminController::class
 
 Route::middleware(['auth:sanctum', 'active', 'password_changed', 'role:administrator'])->group(function () {
     Route::get('admin/activity-logs', [AuditLogController::class, 'index']);
+    Route::get('admin/household-tagging/households', [HouseholdWorkReportController::class, 'households']);
+    Route::get('admin/household-tagging/staff', [HouseholdWorkReportController::class, 'staff']);
+    Route::get('admin/household-tagging/staff/{id}/history', [HouseholdWorkReportController::class, 'staffHistory'])->whereNumber('id');
     Route::get('admin/accounts/options', [AccountManagementController::class, 'options']);
     Route::get('admin/accounts', [AccountManagementController::class, 'index']);
     Route::get('admin/accounts/{id}', [AccountManagementController::class, 'show'])->whereNumber('id');
@@ -64,6 +68,7 @@ Route::middleware(['auth:sanctum', 'active', 'password_changed'])->group(functio
         Route::get('bow/voters', [RecipientController::class, 'index']);
         Route::get('bow/voters/map', [VoterMapController::class, 'index']);
         Route::get('bow/voters/{id}/household', [HouseholdController::class, 'show'])->whereNumber('id');
+        Route::get('bow/voters/{id}/assistance-history', [HouseholdAssistanceController::class, 'memberHistory'])->whereNumber('id');
         Route::get('bow/households', [HouseholdController::class, 'index']);
         Route::post('bow/households/qr-labels', [HouseholdController::class, 'qrLabels']);
         Route::get('bow/households/{id}', [HouseholdController::class, 'details'])->whereNumber('id');
