@@ -131,3 +131,4 @@ dist
 
 # Runtime voter residence photos
 /public/uploads/recipients/houses/
+/public/uploads/recipients/optimized/
