@@ -7,6 +7,7 @@ use App\Models\BowRecipient;
 use App\Support\BowScope;
 use App\Support\HouseholdDirectory;
 use App\Support\HouseholdWork;
+use App\Support\RecipientPhotos;
 use App\Support\ResidenceCoordinates;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Http\Request;
@@ -186,6 +187,7 @@ class HouseholdController extends Controller
 
             $member['profile'] = [
                 'profile_picture' => $profile->profile_picture,
+                'profile_picture_url' => RecipientPhotos::url($profile->profile_picture),
                 'precinct_no' => $profile->precinct_no,
                 'barangay_name' => $profile->barangayRecord?->barangay_name,
                 'purok_name' => $profile->purokRecord?->purok_name,

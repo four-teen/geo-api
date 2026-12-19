@@ -10,6 +10,7 @@ use App\Services\Bow\VoterDuplicateCheck;
 use App\Support\BowScope;
 use App\Support\HouseholdWork;
 use App\Support\LoadProgress;
+use App\Support\RecipientPhotos;
 use Closure;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
@@ -557,23 +558,9 @@ class RecipientController extends Controller
             'is_unassigned' => $barangayId === null,
             'is_deceased' => (bool) $recipient->is_deceased,
             'full_name' => $fullName,
-            'profile_picture_url' => $this->resolveProfilePictureUrl($recipient->profile_picture),
-            'house_picture_url' => $this->resolveProfilePictureUrl($recipient->house_picture),
+            'profile_picture_url' => RecipientPhotos::url($recipient->profile_picture),
+            'house_picture_url' => RecipientPhotos::url($recipient->house_picture),
         ]);
-    }
-
-    private function resolveProfilePictureUrl(?string $path): ?string
-    {
-        $normalized = trim((string) $path);
-        if ($normalized === '') {
-            return null;
-        }
-
-        if (Str::startsWith($normalized, ['http://', 'https://', 'data:'])) {
-            return $normalized;
-        }
-
-        return url('/' . ltrim($normalized, '/'));
     }
 
     private function storeProfilePicture(UploadedFile $file): string
@@ -616,6 +603,7 @@ class RecipientController extends Controller
         if (is_file($absolutePath)) {
             @unlink($absolutePath);
         }
+        RecipientPhotos::removePreview($normalized);
     }
 
     private function nextLegacyId(string $table, string $idColumn): int
